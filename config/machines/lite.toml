@@ -1,0 +1,115 @@
+# OpenTether Lite: 4 tethers (one deck), same 280 mm pod, upgradable to Pro.
+# Single source of truth for geometry: read by the Python core, the CAD
+# generator (cad/) and the Klipper config generator (firmware/klipper/).
+#
+# Frames
+#   Anchor frame (machine frame): origin = bottom-left post axis, +x toward the
+#   bottom-right post, +y toward the top posts, z = 0 on the spoilboard top.
+#   Pod frame: origin = spindle axis on the plane of the foot contact surface,
+#   +x / +y aligned with the anchor frame when yaw = 0, +z up.
+# Units: mm, N, kg, degrees (unless the key name says otherwise).
+
+[machine]
+name = "OpenTether Lite"
+variant = "lite"
+
+[pod]
+size = [280.0, 280.0]            # body footprint x, y
+mass_kg = 6.6                    # with Makita RT0701C router
+inertia_z_kgm2 = 0.095
+cog = [0.0, 0.0, 85.0]           # pod frame
+# Contact points of the feet (pod frame). They define the support polygon.
+feet = [[-118.0, -118.0], [118.0, -118.0], [118.0, 118.0], [-118.0, 118.0]]
+foot_type = "skid"               # "skid" (UHMW/PTFE) or "ball" (ball transfer units)
+friction_skid = 0.18
+friction_ball = 0.03
+
+[tether]
+material = "12-strand UHMWPE braid, 1.5 mm (Dyneema SK78/SK99)"
+EA_N = 45000.0                   # axial stiffness (N per unit strain)
+damping_ratio = 0.03
+t_min_N = 8.0                    # never let a line go below this
+t_max_N = 90.0                   # winch continuous limit (see docs/design.md)
+t_ref_N = 30.0                   # preferred pretension
+internal_length_mm = 320.0       # drum -> sense pulley -> exit pulley path
+
+[winch]
+drum_radius_mm = 20.75           # groove root radius 20.0 + half line diameter
+groove_pitch_mm = 2.0
+turns = 26.0                     # usable grooved turns (3.39 m)
+dead_turns = 2.0                 # always left on the drum
+fleet_distance_mm = 85.0         # drum departure point -> fairlead (fixed drum, modelled)
+fleet_center_turns = 13.0        # paid-out turns at which the line is square to the fairlead
+gear_ratio = 5.0                 # motor : drum (printed herringbone 12T : 60T)
+full_steps = 200
+microsteps = 16
+motor = "NEMA17 59 Ncm (17HS19-2004S1 class)"
+
+[exit]
+radius_mm = 8.0                  # exit pulley effective radius (line centre)
+# Allowed wrap on the exit pulley. Outside this range the line either leaves the
+# pulley (model invalid) or drags on the pod body.
+wrap_min_deg = 3.0
+wrap_max_deg = 92.0
+
+[levels]
+# Exit heights above the foot contact plane (pod frame z).
+lo = 60.0
+
+[anchors]
+# Nominal post positions in the anchor frame. Calibration replaces these.
+# Layout below = full 2440 x 1220 sheet with posts 250 mm out on both axes.
+bl = [0.0, 0.0]
+br = [2940.0, 0.0]
+tr = [2940.0, 1720.0]
+tl = [0.0, 1720.0]
+sheet_origin = [250.0, 250.0]    # sheet bottom-left corner in the anchor frame
+sheet_size = [2440.0, 1220.0]
+
+# One entry per line. exit = exit-pulley centre in the pod frame; z comes from
+# [levels]. Mirror-symmetric routing: every line reaches its corner pulley
+# running parallel to the pod x axis, just inside the bottom (BL, BR) or top
+# (TL, TR) edge, coming from a drum that sits in the same half of the pod.
+# wrap: +1 = wraps counter-clockwise seen from above, -1 = clockwise.
+# arrival_deg = polar angle (pod frame, about the pulley centre) where the
+# incoming straight run first touches the pulley.
+# Mirror symmetry matters: with a pinwheel (all-clockwise) routing the pulley
+# radius offsets add up to a yaw bias and usable area drops from 96 % to 75 %
+# (see docs/design.md, "Line routing").
+[[tethers]]
+name = "bl_lo"
+corner = "bl"
+level = "lo"
+exit = [-132.0, -132.0]
+wrap = 1
+arrival_deg = 90.0
+
+[[tethers]]
+name = "br_lo"
+corner = "br"
+level = "lo"
+exit = [132.0, -132.0]
+wrap = -1
+arrival_deg = 90.0
+
+[[tethers]]
+name = "tr_lo"
+corner = "tr"
+level = "lo"
+exit = [132.0, 132.0]
+wrap = 1
+arrival_deg = -90.0
+
+[[tethers]]
+name = "tl_lo"
+corner = "tl"
+level = "lo"
+exit = [-132.0, 132.0]
+wrap = -1
+arrival_deg = -90.0
+
+[job]
+stock_thickness_mm = 18.0
+# Post collar heights above the stock top for each level. Equal to the exit
+# heights -> horizontal lines. Calibration assumes these are known to ~1 mm.
+anchor_height_above_stock = { lo = 60.0 }

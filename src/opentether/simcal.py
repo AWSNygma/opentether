@@ -1,0 +1,136 @@
+"""Synthetic calibration experiments: generate measurements from a "true"
+machine, run the calibration, and map the resulting cutting error."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .calibration import CalData, CalOptions, calibrate, plan_poses, tape_from_anchors
+from .config import CORNERS, Machine
+from .kinematics import line_states
+from .statics import commanded_unstretched, solve_pose, tension_distribution
+
+
+@dataclass
+class TruthModel:
+    machine: Machine          # true anchors live here
+    offsets: np.ndarray       # c_i
+    scales: np.ndarray        # s_i (true unstretched payout per reported mm)
+
+
+def perturbed_truth(nominal: Machine, rng, anchor_sigma=15.0, scale_sigma=0.004):
+    a = {}
+    for c in CORNERS:
+        a[c] = nominal.anchors_xy[c] + rng.normal(0, anchor_sigma, 2)
+    # re-gauge so BL=(0,0), BR on x axis (pure rigid motion, no loss)
+    bl = a["bl"].copy()
+    ang = np.arctan2(*(a["br"] - bl)[::-1])
+    R = np.array([[np.cos(-ang), -np.sin(-ang)], [np.sin(-ang), np.cos(-ang)]])
+    a = {c: R @ (v - bl) for c, v in a.items()}
+    m = nominal.with_anchors(a)
+    n = m.n
+    offsets = rng.normal(m.internal_length + 40.0, 3.0, n)
+    scales = 1.0 + rng.normal(0, scale_sigma, n)
+    return TruthModel(m, offsets, scales)
+
+
+def measure(truth: TruthModel, poses, rng, sigma_q=0.02, sigma_T=0.4, pose_jitter=8.0):
+    """At each pose the controller settles with balanced tensions; return
+    what the machine records (payouts from steps, load-cell tensions)."""
+    m = truth.machine
+    K, n = len(poses), m.n
+    q = np.zeros((K, n))
+    T = np.zeros((K, n))
+    true_poses = []
+    for k, p in enumerate(poses):
+        tp = np.array(p, float)
+        tp[:2] += rng.normal(0, pose_jitter, 2)
+        tp[2] += rng.normal(0, 0.003)
+        st = line_states(m, tp)
+        d = tension_distribution(m, tp, states=st)
+        L = np.array([s.length for s in st])
+        L0 = (m.internal_length + L) / (1 + d.tension / m.EA)
+        q[k] = (L0 - truth.offsets) / truth.scales + rng.normal(0, sigma_q, n)
+        T[k] = d.tension + rng.normal(0, sigma_T, n)
+        true_poses.append(tp)
+    return q, T, np.array(true_poses)
+
+
+def cut_error_map(truth: TruthModel, est_m: Machine, est_offsets, est_scales, xs, ys):
+    """Bit position error (mm) when the estimated model drives the true
+    machine: |true settled position - target| on a grid."""
+    err = np.full((len(ys), len(xs)), np.nan)
+    tm = truth.machine
+    for j, y in enumerate(ys):
+        for i, x in enumerate(xs):
+            target = np.array([x, y, 0.0])
+            L0_cmd, dist = commanded_unstretched(est_m, target)
+            if not dist.feasible:
+                continue
+            q_cmd = L0_cmd - est_offsets
+            steps_mm = q_cmd / est_scales
+            L0_true = steps_mm * truth.scales + truth.offsets
+            p = solve_pose(tm, L0_true, guess=target)
+            err[j, i] = np.linalg.norm(p[:2] - target[:2])
+    return err
+
+
+def cut_error_vectors(truth: TruthModel, est_m: Machine, est_offsets, est_scales, pts):
+    """Settled bit positions for each target; NaN where the planned tension
+    distribution is infeasible (outside the usable workspace)."""
+    tm = truth.machine
+    out = []
+    for x, y in pts:
+        target = np.array([x, y, 0.0])
+        L0_cmd, dist = commanded_unstretched(est_m, target)
+        if not dist.feasible:
+            out.append([np.nan, np.nan])
+            continue
+        q_cmd = L0_cmd - est_offsets
+        L0_true = q_cmd / est_scales * truth.scales + truth.offsets
+        p = solve_pose(tm, L0_true, guess=target)
+        out.append(p[:2])
+    return np.array(out)
+
+
+def shape_error(targets, actual):
+    """Residual error after removing the best rigid motion (translation +
+    rotation): what the user sees after zeroing on the stock. Also returns
+    the best-fit scale error in ppm (a 1 m part comes out 1 m * (1+ppm/1e6))."""
+    P = np.asarray(targets, float)
+    Q = np.asarray(actual, float)
+    ok = np.all(np.isfinite(Q), axis=1)
+    P, Q = P[ok], Q[ok]
+    pc, qc = P.mean(0), Q.mean(0)
+    H = (P - pc).T @ (Q - qc)
+    U, S, Vt = np.linalg.svd(H)
+    d = np.sign(np.linalg.det(Vt.T @ U.T))
+    R = Vt.T @ np.diag([1, d]) @ U.T
+    fit = (P - pc) @ R.T + qc
+    res = np.full(len(ok), np.nan)
+    res[ok] = np.linalg.norm(Q - fit, axis=1)
+    scale = S.sum() / np.sum((P - pc) ** 2)
+    return res, (scale - 1) * 1e6
+
+
+def run_experiment(nominal: Machine, seed=0, nx=5, ny=3, use_tape=True, tape_sigma=1.0,
+                   sigma_q=0.02, sigma_T=0.4, fit_scales=True, grid_step=200.0, opt=None):
+    rng = np.random.default_rng(seed)
+    truth = perturbed_truth(nominal, rng)
+    poses = plan_poses(nominal, nx, ny)
+    q, T, true_poses = measure(truth, poses, rng, sigma_q, sigma_T)
+    tape = tape_from_anchors(truth.machine.anchors_xy, tape_sigma, rng) if use_tape else {}
+    opt = opt or CalOptions(fit_scales=fit_scales, sigma_q=max(sigma_q, 0.02), sigma_tape=max(tape_sigma, 0.1))
+    res = calibrate(nominal, CalData(poses, q, T, tape), opt)
+    est = nominal.with_anchors(res.anchors)
+    a_err = {c: float(np.linalg.norm(res.anchors[c] - truth.machine.anchors_xy[c])) for c in CORNERS}
+    xs = np.arange(nominal.sheet_origin[0], nominal.sheet_origin[0] + nominal.sheet_size[0] + 1, grid_step)
+    ys = np.arange(nominal.sheet_origin[1], nominal.sheet_origin[1] + nominal.sheet_size[1] + 1, grid_step)
+    pts = np.array([(x, y) for y in ys for x in xs])
+    act = cut_error_vectors(truth, est, res.offsets, res.scales, pts)
+    abs_err = np.linalg.norm(act - pts, axis=1)
+    shp, ppm = shape_error(pts, act)
+    return {"result": res, "truth": truth, "anchor_err": a_err, "xs": xs, "ys": ys,
+            "abs_err": abs_err.reshape(len(ys), len(xs)), "shape_err": shp.reshape(len(ys), len(xs)),
+            "scale_ppm": ppm, "true_poses": true_poses}
