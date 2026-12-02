@@ -1,0 +1,248 @@
+{
+ "schema": 1,
+ "name": "OpenTether Pro",
+ "variant": "pro",
+ "stock_thickness": 18.0,
+ "exit_radius": 8.0,
+ "wrap_min": 0.05235987755982989,
+ "wrap_max": 1.6057029118347832,
+ "EA": 45000.0,
+ "internal_length": 320.0,
+ "t_min": 8.0,
+ "t_max": 90.0,
+ "t_ref": 30.0,
+ "rows": [
+  0,
+  1,
+  5,
+  3,
+  4
+ ],
+ "winch": {
+  "drum_radius": 20.75,
+  "groove_pitch": 2.0,
+  "fleet_distance": 85.0,
+  "fleet_center_turns": 13.0,
+  "gear_ratio": 5.0,
+  "full_steps": 200,
+  "microsteps": 16,
+  "capacity": 3389.778473223387
+ },
+ "lines": [
+  {
+   "name": "bl_lo",
+   "corner": "bl",
+   "level": "lo",
+   "exit": [
+    -132.0,
+    -132.0,
+    60.0
+   ],
+   "wrap": 1,
+   "arrival": 1.5707963267948966,
+   "anchor": [
+    0.0,
+    0.0,
+    78.0
+   ],
+   "offset": 320.0,
+   "scale": 1.0
+  },
+  {
+   "name": "br_lo",
+   "corner": "br",
+   "level": "lo",
+   "exit": [
+    132.0,
+    -132.0,
+    60.0
+   ],
+   "wrap": -1,
+   "arrival": 1.5707963267948966,
+   "anchor": [
+    2940.0,
+    0.0,
+    78.0
+   ],
+   "offset": 320.0,
+   "scale": 1.0
+  },
+  {
+   "name": "tr_lo",
+   "corner": "tr",
+   "level": "lo",
+   "exit": [
+    132.0,
+    132.0,
+    60.0
+   ],
+   "wrap": 1,
+   "arrival": -1.5707963267948966,
+   "anchor": [
+    2940.0,
+    1720.0,
+    78.0
+   ],
+   "offset": 320.0,
+   "scale": 1.0
+  },
+  {
+   "name": "tl_lo",
+   "corner": "tl",
+   "level": "lo",
+   "exit": [
+    -132.0,
+    132.0,
+    60.0
+   ],
+   "wrap": -1,
+   "arrival": -1.5707963267948966,
+   "anchor": [
+    0.0,
+    1720.0,
+    78.0
+   ],
+   "offset": 320.0,
+   "scale": 1.0
+  },
+  {
+   "name": "bl_hi",
+   "corner": "bl",
+   "level": "hi",
+   "exit": [
+    -132.0,
+    -132.0,
+    140.0
+   ],
+   "wrap": 1,
+   "arrival": 1.5707963267948966,
+   "anchor": [
+    0.0,
+    0.0,
+    158.0
+   ],
+   "offset": 320.0,
+   "scale": 1.0
+  },
+  {
+   "name": "br_hi",
+   "corner": "br",
+   "level": "hi",
+   "exit": [
+    132.0,
+    -132.0,
+    140.0
+   ],
+   "wrap": -1,
+   "arrival": 1.5707963267948966,
+   "anchor": [
+    2940.0,
+    0.0,
+    158.0
+   ],
+   "offset": 320.0,
+   "scale": 1.0
+  },
+  {
+   "name": "tr_hi",
+   "corner": "tr",
+   "level": "hi",
+   "exit": [
+    132.0,
+    132.0,
+    140.0
+   ],
+   "wrap": 1,
+   "arrival": -1.5707963267948966,
+   "anchor": [
+    2940.0,
+    1720.0,
+    158.0
+   ],
+   "offset": 320.0,
+   "scale": 1.0
+  },
+  {
+   "name": "tl_hi",
+   "corner": "tl",
+   "level": "hi",
+   "exit": [
+    -132.0,
+    132.0,
+    140.0
+   ],
+   "wrap": -1,
+   "arrival": -1.5707963267948966,
+   "anchor": [
+    0.0,
+    1720.0,
+    158.0
+   ],
+   "offset": 320.0,
+   "scale": 1.0
+  }
+ ],
+ "anchors_xy": {
+  "bl": [
+   0.0,
+   0.0
+  ],
+  "br": [
+   2940.0,
+   0.0
+  ],
+  "tr": [
+   2940.0,
+   1720.0
+  ],
+  "tl": [
+   0.0,
+   1720.0
+  ]
+ },
+ "anchor_height_above_stock": {
+  "lo": 60.0,
+  "hi": 140.0
+ },
+ "pod": {
+  "mass_kg": 8.2,
+  "size": [
+   280.0,
+   280.0
+  ],
+  "feet": [
+   [
+    -118.0,
+    -118.0
+   ],
+   [
+    118.0,
+    -118.0
+   ],
+   [
+    118.0,
+    118.0
+   ],
+   [
+    -118.0,
+    118.0
+   ]
+  ],
+  "cog": [
+   0.0,
+   0.0,
+   95.0
+  ],
+  "friction": 0.18
+ },
+ "sheet_origin": [
+  250.0,
+  250.0
+ ],
+ "sheet_size": [
+  2440.0,
+  1220.0
+ ],
+ "yaw_map": null,
+ "calibration": null
+}

@@ -14,9 +14,9 @@ name = "OpenTether Pro"
 variant = "pro"
 
 [pod]
-size = [280.0, 280.0]            # body footprint x, y
-mass_kg = 8.2                    # with Makita RT0701C router
-inertia_z_kgm2 = 0.115
+size = [280.0, 328.0]            # body footprint x, y (as modelled, cad v0.1)
+mass_kg = 10.1                   # with router; CAD v0.1 estimate
+inertia_z_kgm2 = 0.140
 cog = [0.0, 0.0, 95.0]           # pod frame
 # Contact points of the feet (pod frame). They define the support polygon.
 feet = [[-118.0, -118.0], [118.0, -118.0], [118.0, 118.0], [-118.0, 118.0]]
@@ -31,7 +31,7 @@ damping_ratio = 0.03
 t_min_N = 8.0                    # never let a line go below this
 t_max_N = 90.0                   # winch continuous limit (see docs/design.md)
 t_ref_N = 30.0                   # preferred pretension
-internal_length_mm = 320.0       # drum -> sense pulley -> exit pulley path
+internal_length_mm = 100.0       # drum -> rollers -> fairlead -> exit pulley (CAD v0.1: 99.5)
 
 [winch]
 drum_radius_mm = 20.75           # groove root radius 20.0 + half line diameter
@@ -40,7 +40,7 @@ turns = 26.0                     # usable grooved turns (3.39 m)
 dead_turns = 2.0                 # always left on the drum
 fleet_distance_mm = 85.0         # drum departure point -> fairlead (fixed drum, modelled)
 fleet_center_turns = 13.0        # paid-out turns at which the line is square to the fairlead
-gear_ratio = 5.0                 # motor : drum (printed herringbone 12T : 60T)
+gear_ratio = 5.0                 # motor : drum (spur, module 1.0, 12T : 60T)
 full_steps = 200
 microsteps = 16
 motor = "NEMA17 59 Ncm (17HS19-2004S1 class)"
