@@ -71,6 +71,8 @@ def machine_json(m: Machine, offsets=None, scales=None, yaw_map=None, calibratio
         "pod": {"mass_kg": m.mass, "size": [float(v) for v in m.pod_size],
                 "feet": m.feet.tolist(), "cog": m.cog.tolist(),
                 "friction": m.friction},
+        "sheet_origin": [float(v) for v in m.sheet_origin],
+        "sheet_size": [float(v) for v in m.sheet_size],
         "yaw_map": None if yaw_map is None else yaw_map.to_json(),
         "calibration": calibration,
     }
@@ -87,3 +89,47 @@ def calibration_record(res, method="auto") -> dict:
     return {"rms_mm": res.rms_mm, "iterations": res.iterations, "converged": res.converged,
             "method": method, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "anchor_sigma_mm": {k: [float(x) for x in v] for k, v in res.anchor_sigma.items()}}
+
+
+def machine_from_json(d: dict):
+    """Rebuild (Machine, offsets, scales, yaw_map) from a machine JSON dict."""
+    import math
+
+    from .config import Machine, Tether, Winch
+    from .yawmap import YawMap
+
+    w = d["winch"]
+    winch = Winch(drum_radius=w["drum_radius"], groove_pitch=w["groove_pitch"],
+                  turns=w["capacity"] / (2 * math.pi * w["drum_radius"]), dead_turns=0.0,
+                  fleet_distance=w["fleet_distance"], fleet_center_turns=w["fleet_center_turns"],
+                  gear_ratio=w["gear_ratio"], full_steps=w["full_steps"], microsteps=w["microsteps"])
+    tethers = [Tether(name=l["name"], corner=l["corner"], level=l["level"],
+                      exit_xy=np.array(l["exit"][:2], float), exit_z=float(l["exit"][2]),
+                      wrap=int(l["wrap"]), arrival=float(l["arrival"])) for l in d["lines"]]
+    pod = d.get("pod", {})
+    friction = pod.get("friction", 0.18)
+    m = Machine(
+        name=d["name"], variant=d["variant"],
+        pod_size=np.array(pod.get("size", [280.0, 280.0]), float),
+        mass=pod.get("mass_kg", 8.0), inertia_z=0.1, cog=np.array(pod.get("cog", [0, 0, 90.0]), float),
+        feet=np.array(pod.get("feet", [[-118, -118], [118, -118], [118, 118], [-118, 118]]), float),
+        foot_type="skid", friction_skid=friction, friction_ball=friction,
+        EA=d["EA"], damping_ratio=0.03, t_min=d["t_min"], t_max=d["t_max"], t_ref=d["t_ref"],
+        internal_length=d["internal_length"], winch=winch, exit_radius=d["exit_radius"],
+        wrap_min=d["wrap_min"], wrap_max=d["wrap_max"],
+        levels={t.level: t.exit_z for t in tethers},
+        anchors_xy={k: np.array(v, float) for k, v in d["anchors_xy"].items()},
+        sheet_origin=np.array(d.get("sheet_origin", [0.0, 0.0]), float),
+        sheet_size=np.array(d.get("sheet_size", [0.0, 0.0]), float),
+        tethers=tethers, stock_thickness=d["stock_thickness"],
+        anchor_height_above_stock={k: float(v) for k, v in d["anchor_height_above_stock"].items()},
+        source="json")
+    offsets = np.array([l["offset"] for l in d["lines"]], float)
+    scales = np.array([l["scale"] for l in d["lines"]], float)
+    ym = YawMap.from_json(d["yaw_map"]) if d.get("yaw_map") else None
+    return m, offsets, scales, ym
+
+
+def load_machine_json(path):
+    with open(path) as fh:
+        return machine_from_json(json.load(fh))
