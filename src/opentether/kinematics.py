@@ -111,7 +111,9 @@ def forward_kinematics(m: Machine, lengths, guess=None, anchors=None, iters=30, 
         J = -structure_matrix(m, p, st)[PLANAR].T
         J[:, 2] *= 1.0  # psi in rad, lengths in mm: scaled fine for GN
         dp, *_ = np.linalg.lstsq(J, -r, rcond=None)
+        dp[2] = max(-0.2, min(0.2, dp[2]))        # yaw steps stay small
         p += dp
+        p[2] = wrap_pi(p[2])
         if np.max(np.abs(dp[:2])) < tol and abs(dp[2]) < tol * 1e-3:
             break
     return p

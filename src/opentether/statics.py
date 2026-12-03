@@ -66,12 +66,37 @@ def tension_distribution(m: Machine, pose, w_target=None, rows=None, t_ref=None,
     return Distribution(T, bool(feasible), res)
 
 
+def base_anchors(m: Machine, anchors=None) -> np.ndarray:
+    return m.anchor_array() if anchors is None else np.asarray(anchors, float)
+
+
+def deflected_anchors(m: Machine, states, T, anchors=None) -> np.ndarray:
+    """Post compliance: each post moves by (sum of line pulls on it) / k in xy.
+    A line pulls its post toward the pod with force -T u."""
+    A = base_anchors(m, anchors).copy()
+    k = m.anchor_stiffness
+    if not math.isfinite(k):
+        return A
+    F = {}
+    for t, s, Ti in zip(m.tethers, states, T):
+        F[t.corner] = F.get(t.corner, np.zeros(2)) - Ti * s.u[:2]
+    for i, t in enumerate(m.tethers):
+        A[i, :2] += F[t.corner] / k
+    return A
+
+
 def line_forces(m: Machine, pose, L0, anchors=None):
-    """Tensions given unstretched line lengths L0 (no compression)."""
-    st = line_states(m, pose, anchors)
-    path = np.array([s.length for s in st])
-    stretch = (m.internal_length + path) - L0
-    T = np.maximum(0.0, m.EA * stretch / L0)
+    """Tensions given unstretched line lengths L0 (no compression). With
+    compliant posts the anchor positions are found by fixed-point iteration
+    (posts are much stiffer than lines, so it contracts fast)."""
+    A0 = base_anchors(m, anchors)
+    A = A0
+    for _ in range(1 if not math.isfinite(m.anchor_stiffness) else 6):
+        st = line_states(m, pose, A)
+        path = np.array([s.length for s in st])
+        stretch = (m.internal_length + path) - L0
+        T = np.maximum(0.0, m.EA * stretch / L0)
+        A = deflected_anchors(m, st, T, A0)
     return T, st
 
 
@@ -84,8 +109,14 @@ def tether_wrench(m: Machine, pose, L0, anchors=None):
 def commanded_unstretched(m: Machine, pose, rows=None, w_target=None):
     """What the controller commands for a target pose: unstretched lengths
     that produce the planned tension distribution (flex compensation)."""
+    A0 = m.anchor_array()
     st = line_states(m, pose)
     dist = tension_distribution(m, pose, w_target=w_target, rows=rows, states=st)
+    if math.isfinite(m.anchor_stiffness):
+        for _ in range(4):
+            A = deflected_anchors(m, st, dist.tension, A0)
+            st = line_states(m, pose, A)
+            dist = tension_distribution(m, pose, w_target=w_target, rows=rows, states=st)
     path = np.array([s.length for s in st])
     return unstretched(m, path, dist.tension), dist
 
@@ -99,7 +130,13 @@ def solve_pose(m: Machine, L0, w_ext=np.zeros(3), guess=None, anchors=None, iter
         w, _ = tether_wrench(m, p, L0, anchors)
         f = w[PLANAR] + w_ext
         K = planar_stiffness_from_L0(m, p, L0, anchors)
-        dp = np.linalg.solve(K, f)
+        try:
+            dp = np.linalg.solve(K, f)
+        except np.linalg.LinAlgError:
+            dp = np.linalg.lstsq(K + 1e-6 * np.eye(3), f, rcond=None)[0]
+        step = np.linalg.norm(dp[:2])
+        if step > 50.0:                      # damp wild steps (slack lines)
+            dp *= 50.0 / step
         p = p + dp
         if np.max(np.abs(dp[:2])) < 1e-9:
             break

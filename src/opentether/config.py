@@ -77,6 +77,7 @@ class Machine:
     anchor_height_above_stock: dict
     source: str = ""
     extra: dict = field(default_factory=dict)
+    anchor_stiffness: float = math.inf   # N/mm per post in xy (inf = rigid)
 
     # ----------------------------------------------------------------- helpers
     @property
@@ -192,4 +193,5 @@ def machine_from_dict(d: dict, source: str = "") -> Machine:
         stock_thickness=job["stock_thickness_mm"],
         anchor_height_above_stock={k: float(v) for k, v in job["anchor_height_above_stock"].items()},
         source=source,
+        anchor_stiffness=float(d.get("posts", {}).get("stiffness_N_per_mm", math.inf)),
     )

@@ -9,7 +9,7 @@ import numpy as np
 from .calibration import CalData, CalOptions, calibrate, plan_poses, tape_from_anchors
 from .config import CORNERS, Machine
 from .kinematics import line_states
-from .statics import commanded_unstretched, solve_pose, tension_distribution
+from .statics import commanded_unstretched, deflected_anchors, solve_pose, tension_distribution
 
 
 @dataclass
@@ -35,24 +35,38 @@ def perturbed_truth(nominal: Machine, rng, anchor_sigma=15.0, scale_sigma=0.004)
     return TruthModel(m, offsets, scales)
 
 
-def measure(truth: TruthModel, poses, rng, sigma_q=0.02, sigma_T=0.4, pose_jitter=8.0):
+def measure(truth: TruthModel, poses, rng, sigma_q=0.02, sigma_T=0.4, pose_jitter=8.0,
+            anchors=None, bias_T=None, t_refs=None):
     """At each pose the controller settles with balanced tensions; return
-    what the machine records (payouts from steps, load-cell tensions)."""
+    what the machine records (payouts from steps, load-cell tensions).
+
+    anchors (n,3): true 3D anchor points (e.g. collar height errors; default
+    from truth.machine). bias_T (n,): load-cell bias added to every reading."""
     m = truth.machine
+    levels = [None] if t_refs is None else list(t_refs)
+    poses = [p for p in poses for _ in levels]       # each pose at every level
     K, n = len(poses), m.n
     q = np.zeros((K, n))
     T = np.zeros((K, n))
     true_poses = []
     for k, p in enumerate(poses):
+        lvl = levels[k % len(levels)]
         tp = np.array(p, float)
         tp[:2] += rng.normal(0, pose_jitter, 2)
         tp[2] += rng.normal(0, 0.003)
-        st = line_states(m, tp)
-        d = tension_distribution(m, tp, states=st)
+        st = line_states(m, tp, anchors)
+        d = tension_distribution(m, tp, states=st, t_ref=lvl)
+        if np.isfinite(m.anchor_stiffness):       # compliant posts lean in
+            A0 = m.anchor_array() if anchors is None else np.asarray(anchors, float)
+            for _ in range(4):
+                st = line_states(m, tp, deflected_anchors(m, st, d.tension, A0))
+                d = tension_distribution(m, tp, states=st, t_ref=lvl)
         L = np.array([s.length for s in st])
         L0 = (m.internal_length + L) / (1 + d.tension / m.EA)
         q[k] = (L0 - truth.offsets) / truth.scales + rng.normal(0, sigma_q, n)
         T[k] = d.tension + rng.normal(0, sigma_T, n)
+        if bias_T is not None:
+            T[k] += np.asarray(bias_T, float)
         true_poses.append(tp)
     return q, T, np.array(true_poses)
 
@@ -114,6 +128,15 @@ def shape_error(targets, actual):
     return res, (scale - 1) * 1e6
 
 
+def estimated_machine(nominal: Machine, res) -> Machine:
+    """Machine model the controller would use after calibration result res."""
+    est = nominal.with_anchors(res.anchors)
+    est.EA = nominal.EA * getattr(res, "EA_factor", 1.0)
+    cp = getattr(res, "post_compliance", 0.0)
+    est.anchor_stiffness = (1.0 / cp) if cp > 1e-9 else float("inf")
+    return est
+
+
 def run_experiment(nominal: Machine, seed=0, nx=5, ny=3, use_tape=True, tape_sigma=1.0,
                    sigma_q=0.02, sigma_T=0.4, fit_scales=True, grid_step=200.0, opt=None):
     rng = np.random.default_rng(seed)
@@ -123,7 +146,7 @@ def run_experiment(nominal: Machine, seed=0, nx=5, ny=3, use_tape=True, tape_sig
     tape = tape_from_anchors(truth.machine.anchors_xy, tape_sigma, rng) if use_tape else {}
     opt = opt or CalOptions(fit_scales=fit_scales, sigma_q=max(sigma_q, 0.02), sigma_tape=max(tape_sigma, 0.1))
     res = calibrate(nominal, CalData(poses, q, T, tape), opt)
-    est = nominal.with_anchors(res.anchors)
+    est = estimated_machine(nominal, res)
     a_err = {c: float(np.linalg.norm(res.anchors[c] - truth.machine.anchors_xy[c])) for c in CORNERS}
     xs = np.arange(nominal.sheet_origin[0], nominal.sheet_origin[0] + nominal.sheet_size[0] + 1, grid_step)
     ys = np.arange(nominal.sheet_origin[1], nominal.sheet_origin[1] + nominal.sheet_size[1] + 1, grid_step)

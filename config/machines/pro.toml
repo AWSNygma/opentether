@@ -15,12 +15,12 @@ variant = "pro"
 
 [pod]
 size = [280.0, 328.0]            # body footprint x, y (as modelled, cad v0.1)
-mass_kg = 10.1                   # with router; CAD v0.1 estimate
+mass_kg = 10.5                   # with Makita RT0701C (1.8 kg); CAD v0.1 estimate + router correction
 inertia_z_kgm2 = 0.140
 cog = [0.0, 0.0, 95.0]           # pod frame
 # Contact points of the feet (pod frame). They define the support polygon.
 feet = [[-118.0, -118.0], [118.0, -118.0], [118.0, 118.0], [-118.0, 118.0]]
-foot_type = "skid"               # "skid" (UHMW/PTFE) or "ball" (ball transfer units)
+foot_type = "ball"               # "ball" (25 mm ball transfer units, default v0.2) or "skid" (UHMW/PTFE)
 friction_skid = 0.18
 friction_ball = 0.03
 
@@ -28,8 +28,8 @@ friction_ball = 0.03
 material = "12-strand UHMWPE braid, 1.5 mm (Dyneema SK78/SK99)"
 EA_N = 45000.0                   # axial stiffness (N per unit strain)
 damping_ratio = 0.03
-t_min_N = 8.0                    # never let a line go below this
-t_max_N = 90.0                   # winch continuous limit (see docs/design.md)
+t_min_N = 6.0                    # never let a line go below this
+t_max_N = 80.0                   # 70 % of the line force the motor holds at 1.5 A through 6:1 (115 N)
 t_ref_N = 30.0                   # preferred pretension
 internal_length_mm = 100.0       # drum -> rollers -> fairlead -> exit pulley (CAD v0.1: 99.5)
 
@@ -38,9 +38,9 @@ drum_radius_mm = 20.75           # groove root radius 20.0 + half line diameter
 groove_pitch_mm = 2.0
 turns = 26.0                     # usable grooved turns (3.39 m)
 dead_turns = 2.0                 # always left on the drum
-fleet_distance_mm = 85.0         # drum departure point -> fairlead (fixed drum, modelled)
+fleet_distance_mm = 0.0          # 0 = self-traversing drum (follower in the groove), departure point fixed
 fleet_center_turns = 13.0        # paid-out turns at which the line is square to the fairlead
-gear_ratio = 5.0                 # motor : drum (spur, module 1.0, 12T : 60T)
+gear_ratio = 6.0                 # motor : drum (spur m1.0: steel 12T pinion : printed 72T)
 full_steps = 200
 microsteps = 16
 motor = "NEMA17 59 Ncm (17HS19-2004S1 class)"
@@ -59,12 +59,12 @@ hi = 140.0
 
 [anchors]
 # Nominal post positions in the anchor frame. Calibration replaces these.
-# Layout below = full 2440 x 1220 sheet with posts 250 mm out on both axes.
+# Layout below = full 2440 x 1220 sheet with posts 400 mm out on both axes.
 bl = [0.0, 0.0]
-br = [2940.0, 0.0]
-tr = [2940.0, 1720.0]
-tl = [0.0, 1720.0]
-sheet_origin = [250.0, 250.0]    # sheet bottom-left corner in the anchor frame
+br = [3240.0, 0.0]
+tr = [3240.0, 2020.0]
+tl = [0.0, 2020.0]
+sheet_origin = [400.0, 400.0]    # sheet bottom-left corner in the anchor frame
 sheet_size = [2440.0, 1220.0]
 
 # One entry per line. exit = exit-pulley centre in the pod frame; z comes from
@@ -140,6 +140,11 @@ level = "hi"
 exit = [-132.0, 132.0]
 wrap = -1
 arrival_deg = -90.0
+
+[posts]
+# Lumped xy stiffness of one post at line height (all lines on it together).
+# v0.2 truss post target >= 500 N/mm; calibration can fit the real value.
+stiffness_N_per_mm = 500.0
 
 [job]
 stock_thickness_mm = 18.0

@@ -42,6 +42,11 @@ class CalOptions:
     sigma_scale: float = 0.01
     huber: float = 3.0           # in sigmas
     max_iter: int = 60
+    fit_EA: bool = False         # global line-stiffness factor (EA_true / EA_config);
+                                 # needs data at two or more pretension levels
+    sigma_EA: float = 0.3        # prior on ln(factor)
+    fit_post: bool = False       # global post compliance (all posts alike)
+    sigma_post: float = 10.0     # prior, in um/N (10 um/N = 100 N/mm)
 
 
 @dataclass
@@ -55,6 +60,8 @@ class CalResult:
     anchor_sigma: dict
     converged: bool
     residuals: np.ndarray
+    EA_factor: float = 1.0       # fitted EA / configured EA
+    post_compliance: float = 0.0 # fitted, mm per N (1/stiffness)
 
 
 ANCHOR_PARAMS = [("br", 0), ("tr", 0), ("tr", 1), ("tl", 0), ("tl", 1)]
@@ -68,8 +75,16 @@ def _unpack(m, x, K, opt):
     k += n if opt.fit_offsets else 0
     s = x[k:k + n] if opt.fit_scales else np.ones(n)
     k += n if opt.fit_scales else 0
+    e = float(np.exp(x[k])) if opt.fit_EA else 1.0
+    k += 1 if opt.fit_EA else 0
+    cp = x[k] if opt.fit_post else 0.0
+    k += 1 if opt.fit_post else 0
     poses = x[k:].reshape(K, 3)
-    return a, c, s, poses
+    return a, c, s, poses, e, cp
+
+
+def _n_glob(opt):
+    return int(opt.fit_EA) + int(opt.fit_post)
 
 
 def _anchor_list(m, a):
@@ -101,6 +116,10 @@ def calibrate(m: Machine, data: CalData, opt: CalOptions = CalOptions(),
             x += list(offsets0)
     if opt.fit_scales:
         x += [1.0] * n
+    if opt.fit_EA:
+        x += [0.0]          # ln(EA factor)
+    if opt.fit_post:
+        x += [0.0]
     pg = data.poses_guess.copy()
     pg[:, :2] -= a0["bl"]
     x += list(pg.ravel())
@@ -111,21 +130,31 @@ def calibrate(m: Machine, data: CalData, opt: CalOptions = CalOptions(),
     pairs = list(data.tape.items())
 
     def residuals_and_jac(x, want_jac=True):
-        a, c, s, poses = _unpack(m, x, K, opt)
+        a, c, s, poses, e, cp = _unpack(m, x, K, opt)
         cc = c if opt.fit_offsets else fixed_c
         anchors = _anchor_list(m, a)
-        nr = K * n + len(pairs) + K + (n if opt.fit_scales else 0)
+        nr = K * n + len(pairs) + K + (n if opt.fit_scales else 0) + _n_glob(opt)
         r = np.zeros(nr)
         J = np.zeros((nr, len(x))) if want_jac else None
         off_c = 5
         off_s = 5 + (n if opt.fit_offsets else 0)
-        off_p = off_s + (n if opt.fit_scales else 0)
+        off_g = off_s + (n if opt.fit_scales else 0)
+        off_p = off_g + _n_glob(opt)
+        EA = m.EA * e
         row = 0
         for k in range(K):
             st = line_states(m, poses[k], anchors)
+            if opt.fit_post and cp != 0.0:
+                # posts lean toward the pod by compliance * (measured line pulls)
+                F = {}
+                for t, sti, Ti in zip(m.tethers, st, data.T[k]):
+                    F[t.corner] = F.get(t.corner, np.zeros(2)) - Ti * sti.u[:2]
+                Ak = [np.array([A[0] + cp * 1e-3 * F[t.corner][0], A[1] + cp * 1e-3 * F[t.corner][1], A[2]])
+                      for t, A in zip(m.tethers, anchors)]
+                st = line_states(m, poses[k], Ak)
             W = structure_matrix(m, poses[k], st)
             for i, t in enumerate(m.tethers):
-                f = 1.0 / (1.0 + data.T[k, i] / m.EA)
+                f = 1.0 / (1.0 + data.T[k, i] / EA)
                 model = (m.internal_length + st[i].length) * f - cc[i]
                 r[row] = (model - s[i] * data.q[k, i]) / opt.sigma_q
                 if want_jac:
@@ -163,6 +192,20 @@ def calibrate(m: Machine, data: CalData, opt: CalOptions = CalOptions(),
                 if want_jac:
                     J[row, off_s + i] = 1.0 / opt.sigma_scale
                 row += 1
+        if opt.fit_EA:
+            r[row] = math.log(e) / opt.sigma_EA
+            row += 1
+        if opt.fit_post:
+            r[row] = cp / opt.sigma_post
+            row += 1
+        if want_jac and _n_glob(opt):
+            # global parameters: forward differences on the full residual
+            for j in range(off_g, off_g + _n_glob(opt)):
+                h = 1e-4 if (opt.fit_EA and j == off_g) else 1e-2
+                xh = x.copy()
+                xh[j] += h
+                rh, _ = residuals_and_jac(xh, want_jac=False)
+                J[:, j] = (rh - r) / h
         return r, J
 
     def robust_w(r):
@@ -209,7 +252,7 @@ def calibrate(m: Machine, data: CalData, opt: CalOptions = CalOptions(),
             converged = True
             break
 
-    a, c, s, poses = _unpack(m, x, K, opt)
+    a, c, s, poses, e, cp = _unpack(m, x, K, opt)
     # covariance of the anchor parameters
     Jw = J * w[:, None]
     try:
@@ -224,7 +267,8 @@ def calibrate(m: Machine, data: CalData, opt: CalOptions = CalOptions(),
     poses_out = poses.copy()
     poses_out[:, :2] += a0["bl"]
     return CalResult(anchors, (c if opt.fit_offsets else fixed_c).copy(), s.copy(), poses_out,
-                     float(np.sqrt(np.mean(meas ** 2))), it, asig, converged, meas)
+                     float(np.sqrt(np.mean(meas ** 2))), it, asig, converged, meas,
+                     EA_factor=float(e), post_compliance=float(cp) * 1e-3)
 
 
 # ----------------------------------------------------------- pose planning

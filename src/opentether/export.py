@@ -71,6 +71,7 @@ def machine_json(m: Machine, offsets=None, scales=None, yaw_map=None, calibratio
         "pod": {"mass_kg": m.mass, "size": [float(v) for v in m.pod_size],
                 "feet": m.feet.tolist(), "cog": m.cog.tolist(),
                 "friction": m.friction},
+        "anchor_stiffness": (None if not np.isfinite(m.anchor_stiffness) else float(m.anchor_stiffness)),
         "sheet_origin": [float(v) for v in m.sheet_origin],
         "sheet_size": [float(v) for v in m.sheet_size],
         "yaw_map": None if yaw_map is None else yaw_map.to_json(),
@@ -123,7 +124,8 @@ def machine_from_json(d: dict):
         sheet_size=np.array(d.get("sheet_size", [0.0, 0.0]), float),
         tethers=tethers, stock_thickness=d["stock_thickness"],
         anchor_height_above_stock={k: float(v) for k, v in d["anchor_height_above_stock"].items()},
-        source="json")
+        source="json",
+        anchor_stiffness=(math.inf if d.get("anchor_stiffness") is None else float(d["anchor_stiffness"])))
     offsets = np.array([l["offset"] for l in d["lines"]], float)
     scales = np.array([l["scale"] for l in d["lines"]], float)
     ym = YawMap.from_json(d["yaw_map"]) if d.get("yaw_map") else None
