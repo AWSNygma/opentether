@@ -2,9 +2,15 @@
 
 check_job():   bounding boxes (work + anchor frame), workspace feasibility
                of every point (tension margin >= 0 with the machine's yaw
-               map), out-of-bounds segments with line numbers, cut / rapid
-               length, time estimate (dynamics.plan trapezoid model), tools,
-               depth range, max feed, pod overhang beyond the sheet.
+               map) at zero load AND under the expected load in the actual
+               motion direction (foot friction while the pod slides, plus
+               cutting force and router torque below the surface: lines in
+               [t_min, t_max] while resisting it, planar rows), out-of-bounds
+               segments with line numbers, cut / rapid length, time estimate
+               (Klipper-style junction model), tools, depth range, max feed,
+               pod overhang beyond the sheet and loss of support (centre of
+               gravity closer than support_margin to the edge of the feet
+               still on the sheet: job NOT OK).
 simulate_job(): runs dynamics.simulate on (part of) a job, raw and
                post-processed, and measures the contour error against the
                original path.
@@ -18,8 +24,10 @@ import numpy as np
 
 from . import dynamics as D
 from .gcode import Move, ParseOptions, Program, parse
-from .post import (PostOptions, WorkFrame, junction_speeds, post_process_ex,
+from .kinematics import PLANAR
+from .post import (PostOptions, WorkFrame, cut_angle, junction_speeds, post_process_ex,
                    resolve_machine, trapezoid_times)
+from .statics import convex_hull, polygon_margin
 from .workspace import tension_margin
 
 
@@ -87,6 +95,120 @@ class FeasibilityGrid:
         return out
 
 
+class LoadedGrid:
+    """Tension margin (N, planar rows) while the lines resist the expected
+    load for a motion direction: foot friction mu*W against the motion,
+    plus (cutting) the cutting force rotated cut_angle from -feed and the
+    router torque. Nodes every `step` mm x n_dir directions per load case,
+    bilinear in xy and linear in direction; exact LP (cached: 1 mm, 2 deg)
+    where any neighbouring node value is below `band`."""
+
+    def __init__(self, m, lo, hi, step=100.0, yaw_map=None, mu=None, cut_force=8.0,
+                 cut_angle_deg=-45.0, router_torque=60.0, n_dir=16, band=3.0):
+        self.m, self.yaw_map, self.band, self.n_dir = m, yaw_map, band, n_dir
+        self.mu = m.friction if mu is None else mu
+        self.cut_force, self.router_torque = cut_force, router_torque
+        a = math.radians(cut_angle_deg)
+        self.rc, self.rs = math.cos(a), math.sin(a)
+        lo = np.asarray(lo, float) - step
+        hi = np.asarray(hi, float) + step
+        self.x0, self.y0, self.step = float(lo[0]), float(lo[1]), float(step)
+        nx = max(int(math.ceil((hi[0] - lo[0]) / step)) + 1, 2)
+        ny = max(int(math.ceil((hi[1] - lo[1]) / step)) + 1, 2)
+        th = 2 * math.pi * np.arange(n_dir) / n_dir
+        self.M = np.array([[[[self._exact(self.x0 + i * step, self.y0 + j * step, t, cut) for t in th]
+                             for i in range(nx)] for j in range(ny)] for cut in (False, True)])
+        self.cache = {}
+        self.n_exact = 0
+
+    def wrench(self, theta, cutting):
+        """Planar wrench the lines must deliver (Fx, Fy, Mz)."""
+        d = np.array([math.cos(theta), math.sin(theta)])
+        F = -self.mu * self.m.weight * d                       # friction on the pod
+        Mz = 0.0
+        if cutting:
+            rd = np.array([self.rc * d[0] - self.rs * d[1], self.rs * d[0] + self.rc * d[1]])
+            F = F - self.cut_force * rd
+            Mz = self.router_torque
+        return -np.array([F[0], F[1], Mz])
+
+    def _exact(self, x, y, theta, cutting):
+        psi = float(self.yaw_map(x, y)) if self.yaw_map is not None else 0.0
+        tau, _ = tension_margin(self.m, (x, y, psi), rows=PLANAR, w_target=self.wrench(theta, cutting))
+        return tau
+
+    def exact_cached(self, x, y, theta, cutting):
+        key = (round(x), round(y), int(round(math.degrees(theta) / 2.0)) % 180, bool(cutting))
+        v = self.cache.get(key)
+        if v is None:
+            v = self._exact(float(key[0]), float(key[1]), math.radians(2.0 * key[2]), key[3])
+            self.cache[key] = v
+            self.n_exact += 1
+        return v
+
+    def margin(self, axy, theta, cutting):
+        P = np.atleast_2d(np.asarray(axy, float))
+        theta = np.asarray(theta, float)
+        cutting = np.asarray(cutting, bool)
+        _, ny, nx, nd = self.M.shape
+        fx = np.clip((P[:, 0] - self.x0) / self.step, 0, nx - 1 - 1e-9)
+        fy = np.clip((P[:, 1] - self.y0) / self.step, 0, ny - 1 - 1e-9)
+        i, j = fx.astype(int), fy.astype(int)
+        tx, ty = fx - i, fy - j
+        ft = np.mod(theta, 2 * math.pi) / (2 * math.pi) * nd
+        k0 = np.floor(ft).astype(int) % nd
+        k1 = (k0 + 1) % nd
+        tt = ft - np.floor(ft)
+        c = cutting.astype(int)
+        vals = []
+        for jj, ii in ((j, i), (j, i + 1), (j + 1, i), (j + 1, i + 1)):
+            vals.append(self.M[c, jj, ii, k0])
+            vals.append(self.M[c, jj, ii, k1])
+        V = np.stack(vals, 1)
+        fin = np.isfinite(V).all(1)
+        with np.errstate(invalid="ignore"):
+            Vc = np.where(np.isfinite(V), V, 0.0)
+            ang = [(1 - tt) * Vc[:, 2 * q] + tt * Vc[:, 2 * q + 1] for q in range(4)]
+            interp = (1 - ty) * ((1 - tx) * ang[0] + tx * ang[1]) + ty * ((1 - tx) * ang[2] + tx * ang[3])
+        out = np.full(len(P), -np.inf)
+        safe = fin & (np.where(np.isfinite(V), V, -np.inf).min(1) >= self.band)
+        out[safe] = interp[safe]
+        for q in np.nonzero(~safe)[0]:
+            out[q] = self.exact_cached(P[q, 0], P[q, 1], float(theta[q]), bool(cutting[q]))
+        return out
+
+
+def contact_points(m, foot_type=None, pad_d=40.0, n=16):
+    """Foot contact points (pod frame) and the foot each belongs to: ball
+    transfer units are points, skids are discs of pad_d (rim + centre)."""
+    ft = m.foot_type if foot_type is None else foot_type
+    pts, owner = [], []
+    for k, (fx, fy) in enumerate(np.asarray(m.feet, float)):
+        cand = [(fx, fy)]
+        if ft != "ball":
+            cand += [(fx + 0.5 * pad_d * math.cos(a), fy + 0.5 * pad_d * math.sin(a))
+                     for a in np.linspace(0, 2 * math.pi, n, endpoint=False)]
+        pts += cand
+        owner += [k] * len(cand)
+    return np.array(pts), np.array(owner)
+
+
+def support_margin(pts, cop):
+    """Signed distance (mm) of cop inside the convex hull of the supporting
+    points (negative outside; a segment or point support is never > 0)."""
+    if len(pts) == 0:
+        return -math.inf
+    hull = convex_hull(pts)
+    if len(hull) >= 3:
+        return polygon_margin(hull, np.asarray(cop, float))
+    if len(hull) == 1:
+        return -float(np.linalg.norm(cop - hull[0]))
+    a, b = hull[0], hull[1]
+    ab = b - a
+    t = np.clip(np.dot(cop - a, ab) / np.dot(ab, ab), 0, 1)
+    return -float(np.linalg.norm(cop - (a + t * ab)))
+
+
 # ------------------------------------------------------------------ report
 @dataclass
 class JobOptions:
@@ -94,11 +216,25 @@ class JobOptions:
     rotation_deg: float = 0.0
     sample_step: float = 10.0          # mm, spacing of the feasibility samples
     feas_step: float = 50.0            # mm, feasibility grid
-    accel: float = 300.0               # mm/s^2 (planner model)
+    accel: float = 100.0               # mm/s^2 (planner model = Klipper max_accel, v0.2 cfg)
     junction_angle_deg: float = 8.0
+    corner_model: str = "klipper"      # time estimate: 'klipper' junction deviation or 'plan'
+    square_corner_velocity: float = 0.5
     rapid_feed: float = 50.0           # mm/s
     overhang_allow: float = 20.0       # mm beyond the sheet before a warning
     chord_tol: float = 0.01
+    # loaded feasibility (expected load in the motion direction)
+    loaded: bool = True
+    mu: float | None = None            # foot friction (None -> machine: ball 0.03, skid 0.18)
+    cut_force: float = 8.0             # N while below surface_z
+    cut_angle_deg: float | None = None  # None -> from spindle_rotation (post.cut_angle)
+    spindle_rotation: str = "cw"
+    router_torque: float = 60.0        # N*mm while cutting
+    load_step: float = 100.0           # mm, loaded-margin grid
+    # support: the centre of gravity must stay this far inside the feet still on the sheet
+    support_margin: float = 20.0       # mm
+    support_extend: float = 0.0        # mm the supporting surface extends past the sheet
+                                       # (boards of the same thickness around it)
 
 
 @dataclass
@@ -145,10 +281,16 @@ class JobReport:
     warnings: list
     errors: list
     stats: dict = field(default_factory=dict)
+    min_margin_zero_load_N: float = math.inf
+    min_margin_loaded_N: float | None = None
+    load_description: str = ""
+    support_margin_min_mm: float = math.inf
+    support_required_mm: float = 20.0
+    support_lost: list = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
-        return not self.out_of_bounds and not self.errors
+        return not self.out_of_bounds and not self.errors and not self.support_lost
 
     def to_dict(self):
         def conv(v):
@@ -193,6 +335,9 @@ class JobReport:
              f"workspace      min tension margin {self.min_margin_N:.1f} N, "
              + ("all points inside" if not self.out_of_bounds else f"{len(self.out_of_bounds)} OUT-OF-BOUNDS range(s)"),
              ]
+        if self.min_margin_loaded_N is not None:
+            L.append(f"  margin        zero load {self.min_margin_zero_load_N:.1f} N, loaded "
+                     f"{self.min_margin_loaded_N:.1f} N ({self.load_description})")
         for r in self.out_of_bounds[:max_items]:
             L.append(f"  out of bounds  {r} N")
         if len(self.out_of_bounds) > max_items:
@@ -204,6 +349,12 @@ class JobReport:
             L.append(f"  overhang       {r} mm")
         if self.feet_off_sheet:
             L.append(f"  a foot leaves the sheet in {len(self.feet_off_sheet)} range(s), first {self.feet_off_sheet[0]} mm")
+        sm = self.support_margin_min_mm
+        L.append(f"support        min CoG margin {'-inf' if not math.isfinite(sm) else f'{sm:.0f}'} mm"
+                 f" inside the feet on the sheet (need >= {self.support_required_mm:g})"
+                 + ("" if not self.support_lost else f", SUPPORT LOST in {len(self.support_lost)} range(s)"))
+        for r in self.support_lost[:max_items]:
+            L.append(f"  SUPPORT LOST   {r} mm")
         for r in self.cut_outside_sheet[:max_items]:
             L.append(f"  CUT OUTSIDE SHEET {r} mm")
         for r in self.rapid_below_surface[:max_items]:
@@ -257,8 +408,10 @@ def _samples(moves, step):
     return P, owner
 
 
-def plan_time(moves, accel=300.0, junction_angle_deg=8.0, stops=None):
-    """Motion time (s) of the moves with the dynamics.plan model in 3D."""
+def plan_time(moves, accel=300.0, junction_angle_deg=8.0, stops=None, corner_model="plan",
+              square_corner_velocity=5.0):
+    """Motion time (s) of the moves with the dynamics.plan model in 3D
+    (corner_model 'klipper': Klipper junction deviation instead)."""
     if not moves:
         return 0.0
     S = np.array([mv.start for mv in moves])
@@ -280,7 +433,8 @@ def plan_time(moves, accel=300.0, junction_angle_deg=8.0, stops=None):
         st2[:-1] = st[ki]
         st2[-1] = st[-1]
         st = st2
-    vj = junction_speeds(dirs[ki], L[ki], feed[ki], accel, junction_angle_deg, st)
+    vj = junction_speeds(dirs[ki], L[ki], feed[ki], accel, junction_angle_deg, st, corner_model,
+                         square_corner_velocity)
     return float(trapezoid_times(L[ki], vj[:-1], vj[1:], feed[ki], accel).sum())
 
 
@@ -334,8 +488,33 @@ def check_job(source, machine, work_origin_anchor_xy, options: JobOptions | None
     A = frame.to_anchor(P[:, :2])
     bba = (np.r_[A.min(0), bbw[0][2]], np.r_[A.max(0), bbw[1][2]])
     grid = feas_grid or FeasibilityGrid(m, A.min(0), A.max(0), opt.feas_step, bundle.yaw_map)
-    marg = grid.margin(A)
+    marg0 = grid.margin(A)
+    marg = marg0.copy()
     nm = len(moves)
+    lxy_m = np.hypot(E[:, 0] - S[:, 0], E[:, 1] - S[:, 1])
+    min_loaded, load_desc, lgrid = None, "", None
+    mu = m.friction if opt.mu is None else opt.mu
+    if opt.loaded:
+        ang = cut_angle(opt)
+        load_desc = (f"friction mu {mu:g} x {m.weight:.0f} N against the motion, cutting "
+                     f"{opt.cut_force:g} N @ {ang:g} deg from -feed + {opt.router_torque:g} N*mm")
+        da = frame.vec_to_anchor(E[:, :2] - S[:, :2])
+        theta = np.arctan2(da[:, 1], da[:, 0])
+        moving = (lxy_m > 1e-6)[owner]
+        ml = np.full(len(A), np.inf)
+        if moving.any():
+            lgrid = LoadedGrid(m, A.min(0), A.max(0), opt.load_step, bundle.yaw_map, mu, opt.cut_force,
+                               ang, opt.router_torque)
+            ml[moving] = lgrid.margin(A[moving], theta[owner][moving], cut[owner][moving])
+            min_loaded = float(ml[moving].min())
+        else:
+            min_loaded = math.inf
+        only_loaded = (ml < 0) & (marg0 >= 0)
+        if only_loaded.any():
+            ln = sorted({int(moves[o].line) for o in owner[only_loaded]})
+            warnings.append(f"{len(ln)} move(s) are feasible at rest but the lines cannot hold the expected "
+                            f"load there ({load_desc}); first line {ln[0]}")
+        marg = np.minimum(marg0, ml)
     mmin = np.full(nm, np.inf)
     np.minimum.at(mmin, owner, marg)
     worst_pt = np.zeros((nm, 2))
@@ -372,6 +551,24 @@ def check_job(source, machine, work_origin_anchor_xy, options: JobOptions | None
     fom = np.zeros(nm)
     np.maximum.at(fom, owner, foot_out)
     feet_ranges = _ranges(fom > 0, lines, fom, ov_pt, worst="max")
+    # support: centre of gravity inside the feet that are still on the sheet
+    cpts, _ = contact_points(m)
+    cog = np.asarray(m.cog[:2], float)
+    sup_full = support_margin(cpts, cog)
+    ext = opt.support_extend
+    X = A[:, 0:1] + c[:, None] * cpts[None, :, 0] - s[:, None] * cpts[None, :, 1]
+    Y = A[:, 1:2] + s[:, None] * cpts[None, :, 0] + c[:, None] * cpts[None, :, 1]
+    on = (X >= sx0 - ext) & (X <= sx1 + ext) & (Y >= sy0 - ext) & (Y <= sy1 + ext)
+    sm = np.full(len(A), sup_full)
+    for q in np.nonzero(~on.all(1))[0]:
+        sm[q] = support_margin(cpts[on[q]], cog)
+    smm = np.full(nm, np.inf)
+    np.minimum.at(smm, owner, sm)
+    sm_pt = np.zeros((nm, 2))
+    order = np.lexsort((sm, owner))
+    firsts = order[np.r_[True, owner[order][1:] != owner[order][:-1]]]
+    sm_pt[owner[firsts]] = A[firsts]
+    sup_lost = _ranges(smm < opt.support_margin, lines, smm, sm_pt, worst="min")
     # bit outside the sheet while cutting
     bit_out = np.maximum.reduce([np.zeros(len(A)), sx0 - A[:, 0], A[:, 0] - sx1, sy0 - A[:, 1], A[:, 1] - sy1])
     bom = np.zeros(nm)
@@ -396,7 +593,8 @@ def check_job(source, machine, work_origin_anchor_xy, options: JobOptions | None
             mi = idx[id(it)]
         else:
             stops.append(mi + 1)
-    t_est = plan_time(moves, opt.accel, opt.junction_angle_deg, stops)
+    t_est = plan_time(moves, opt.accel, opt.junction_angle_deg, stops, opt.corner_model,
+                      opt.square_corner_velocity)
     z_cut = np.r_[S[cut, 2], E[cut, 2]] if cut.any() else None
     flat = cut & (np.abs(E[:, 2] - S[:, 2]) < 1e-6) & (lxy > 1e-6)
     levels = sorted({round(float(z), 2) for z in E[flat, 2]}, reverse=True)
@@ -417,7 +615,12 @@ def check_job(source, machine, work_origin_anchor_xy, options: JobOptions | None
         overhang_ranges=ov_ranges, feet_off_sheet=feet_ranges, cut_outside_sheet=cut_out,
         rapid_below_surface=rapid_low, warnings=warnings, errors=errors,
         stats={"samples": int(len(A)), "exact_margin_evals": grid.n_exact,
-               "grid_nodes": int(grid.M.size)})
+               "grid_nodes": int(grid.M.size),
+               "loaded_grid_lps": 0 if lgrid is None else int(lgrid.M.size),
+               "loaded_exact_evals": 0 if lgrid is None else lgrid.n_exact},
+        min_margin_zero_load_N=float(np.min(marg0)), min_margin_loaded_N=min_loaded,
+        load_description=load_desc, support_margin_min_mm=float(sm.min()),
+        support_required_mm=float(opt.support_margin), support_lost=sup_lost)
 
 
 # --------------------------------------------------------------- simulation
@@ -459,12 +662,13 @@ def contour_error_segments(A, B, Q, h=0.5, return_nearest=False):
 
 
 def plan_program(items, frame: WorkFrame, surface_z=0.0, accel=300.0, max_seconds=None,
-                 hold_max=2.0):
+                 hold_max=2.0, corner_model="plan", square_corner_velocity=5.0):
     """Planner samples (t, xy anchor, v, cutting) for a program. The path is
     split into XY chains at Z-only moves and actions (the machine stops
     there); each chain is planned with dynamics.plan, and Z moves / dwells
     become holds of up to hold_max s. Returns also the number of items used
-    (truncated at max_seconds)."""
+    (truncated at max_seconds). corner_model / square_corner_velocity as in
+    dynamics.plan ('klipper' = Klipper junction deviation)."""
     T, P, Vv, C = [], [], [], []
     t0 = 0.0
     chain = []
@@ -475,7 +679,8 @@ def plan_program(items, frame: WorkFrame, surface_z=0.0, accel=300.0, max_second
         nonlocal t0, chain, hold
         if not chain:
             return
-        t, xy, v, c = D.plan(chain, accel=accel)
+        t, xy, v, c = D.plan(chain, accel=accel, corner_model=corner_model,
+                             square_corner_velocity=square_corner_velocity)
         if T:
             t0 += max(hold, 0.002)
         T.append(t + t0)
@@ -570,7 +775,8 @@ def simulate_job(source, machine, work_origin_anchor_xy, post_options: PostOptio
         a, b = line_range
         items = [it for it in items if a <= it.line <= b]
     # truncate by time on the raw plan
-    _, _, _, _, used = plan_program(items, frame, popt.surface_z, popt.accel, max_seconds)
+    pk = dict(corner_model=popt.corner_model, square_corner_velocity=popt.square_corner_velocity)
+    _, _, _, _, used = plan_program(items, frame, popt.surface_z, popt.accel, max_seconds, **pk)
     items = items[:used]
     sub = Program(items, [], [], [], prog.units, prog.work_offsets, prog.n_lines)
     moves = sub.moves
@@ -584,7 +790,7 @@ def simulate_job(source, machine, work_origin_anchor_xy, post_options: PostOptio
     mu = m.friction if popt.mu is None else popt.mu
     cfg_kw = dict(dt=sim_dt, mu=mu if plant_mu is None else plant_mu,
                   cut_force=popt.cut_force if plant_cut_force is None else plant_cut_force,
-                  cut_angle_deg=popt.cut_angle_deg, router_torque=popt.router_torque,
+                  cut_angle_deg=cut_angle(popt), router_torque=popt.router_torque,
                   yaw_map=bundle.yaw_map, quantize=quantize)
     out = {}
     post_stats = None
@@ -592,7 +798,7 @@ def simulate_job(source, machine, work_origin_anchor_xy, post_options: PostOptio
     for case in cases:
         if case in ("raw", "ideal"):
             if raw_plan is None:
-                raw_plan = plan_program(items, frame, popt.surface_z, popt.accel)[:4]
+                raw_plan = plan_program(items, frame, popt.surface_z, popt.accel, **pk)[:4]
             t, xy, v, c = raw_plan
             cfg = D.SimConfig(feedforward=(case == "ideal"), ff_mu=mu, ff_cut=popt.cut_force, **cfg_kw)
         elif case == "post":
@@ -600,7 +806,7 @@ def simulate_job(source, machine, work_origin_anchor_xy, post_options: PostOptio
             post_stats = pr.stats
             prog2 = parse(pr.text, ParseOptions(chord_tol=popt.chord_tol, rapid_feed=popt.rapid_feed))
             f2 = frame if popt.output_frame == "work" else WorkFrame((0.0, 0.0), 0.0)
-            t, xy, v, c = plan_program(prog2.items, f2, popt.surface_z, popt.accel)[:4]
+            t, xy, v, c = plan_program(prog2.items, f2, popt.surface_z, popt.accel, **pk)[:4]
             cfg = D.SimConfig(feedforward=False, **cfg_kw)
         else:
             raise ValueError(f"unknown case {case!r}")

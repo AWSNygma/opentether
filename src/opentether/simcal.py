@@ -51,9 +51,9 @@ def measure(truth: TruthModel, poses, rng, sigma_q=0.02, sigma_T=0.4, pose_jitte
     true_poses = []
     for k, p in enumerate(poses):
         lvl = levels[k % len(levels)]
-        tp = np.array(p, float)
-        tp[:2] += rng.normal(0, pose_jitter, 2)
-        tp[2] += rng.normal(0, 0.003)
+        if k % len(levels) == 0:       # the pod does not move between levels
+            jit = np.array([*rng.normal(0, pose_jitter, 2), rng.normal(0, 0.003)])
+        tp = np.array(p, float) + jit
         st = line_states(m, tp, anchors)
         d = tension_distribution(m, tp, states=st, t_ref=lvl)
         if np.isfinite(m.anchor_stiffness):       # compliant posts lean in
@@ -138,13 +138,20 @@ def estimated_machine(nominal: Machine, res) -> Machine:
 
 
 def run_experiment(nominal: Machine, seed=0, nx=5, ny=3, use_tape=True, tape_sigma=1.0,
-                   sigma_q=0.02, sigma_T=0.4, fit_scales=True, grid_step=200.0, opt=None):
+                   sigma_q=0.02, sigma_T=0.3, fit_scales=True, grid_step=200.0, opt=None,
+                   t_refs=(15.0, 45.0), ea_sigma=0.15):
+    """v0.2 pipeline: each pose recorded at two pretension levels, EA fitted.
+    The true line EA differs from the configured one by ea_sigma (relative)."""
     rng = np.random.default_rng(seed)
     truth = perturbed_truth(nominal, rng)
+    truth.machine.EA = nominal.EA * float(np.exp(rng.normal(0, ea_sigma)))
     poses = plan_poses(nominal, nx, ny)
-    q, T, true_poses = measure(truth, poses, rng, sigma_q, sigma_T)
+    q, T, true_poses = measure(truth, poses, rng, sigma_q, sigma_T, t_refs=t_refs)
+    if t_refs:
+        poses = np.repeat(poses, len(t_refs), axis=0)
     tape = tape_from_anchors(truth.machine.anchors_xy, tape_sigma, rng) if use_tape else {}
-    opt = opt or CalOptions(fit_scales=fit_scales, sigma_q=max(sigma_q, 0.02), sigma_tape=max(tape_sigma, 0.1))
+    opt = opt or CalOptions(fit_scales=fit_scales, sigma_q=max(sigma_q, 0.02),
+                            sigma_tape=max(tape_sigma, 0.1), fit_EA=bool(t_refs), max_iter=200)
     res = calibrate(nominal, CalData(poses, q, T, tape), opt)
     est = estimated_machine(nominal, res)
     a_err = {c: float(np.linalg.norm(res.anchors[c] - truth.machine.anchors_xy[c])) for c in CORNERS}

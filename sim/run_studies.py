@@ -61,7 +61,7 @@ def study_workspace(summary, step):
     for name in ["lite", "pro"]:
         m = load_machine(name)
         xs, ys = sheet_grid(m, step=step)
-        g = evaluate_grid(m, xs, ys)
+        g = evaluate_grid(m, xs, ys, friction=m.friction_skid)
         gb = evaluate_grid(m, xs, ys, friction=m.friction_ball)
         gp = evaluate_grid(pinwheel(m), xs, ys)
         rows[name] = {
@@ -178,9 +178,9 @@ def study_dynamics(summary):
             segs, path = square_circle(c)
             t, xy, v, cut = plan(segs, accel=300)
             for label, cfg in [
-                ("skid", SimConfig()),
+                ("skid", SimConfig(mu=m.friction_skid)),
                 ("skid + ideal feed-forward (model 30 % / 50 % off)",
-                 SimConfig(feedforward=True, ff_mu=0.7 * m.friction_skid, ff_cut=4.0)),
+                 SimConfig(mu=m.friction_skid, feedforward=True, ff_mu=0.7 * m.friction_skid, ff_cut=4.0)),
                 ("ball", SimConfig(mu=m.friction_ball)),
                 ("ball + ideal feed-forward (model off)",
                  SimConfig(mu=m.friction_ball, feedforward=True, ff_mu=0.045, ff_cut=4.0))]:

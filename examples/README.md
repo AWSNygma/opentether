@@ -9,77 +9,85 @@ the job area, Z0 = stock top.
 | `vcarve_inch_sample.nc` | VCarve "GRBL (inch)" | 8 x 5 in rounded plaque outline (2 passes), two 1 in holes (G2 half arcs), no spaces, nested `( (..) )` comments |
 | `sheet_nesting_4x8.nc` | generic grbl (mm) | full 2440 x 1220 sheet, 9 cabinet parts, rounded corners, helical 25/40 mm holes, handle slots, tabs (4.3 mm), 6 depth passes to -18.3 mm, 6.35 mm end mill, 1500 mm/min |
 | `pen_plot_sample.nc` | Kiri:Moto style (`;` comments) | 6000-point spirograph + hatched square, pen at Z-0.5 |
-| `calibration_data_sample.json` + `pro_nominal.machine.json` | solve-cal input | synthetic recording (15 poses, Pro, tape incl. both diagonals); `_truth_anchors_xy` is extra info for checking |
+| `calibration_data_sample.json` + `pro_nominal.machine.json` | solve-cal input | synthetic v0.2 recording: 15 poses x 2 pretension levels (15 / 45 N, `t_ref` per record), Pro, tape incl. both diagonals; the true line EA is 10 % below the config and the posts are 400 N/mm; `_truth_*` keys are extra info for checking |
 
 ```
 .venv/bin/python examples/make_examples.py [--bench] [--cal-data]
 .venv/bin/python examples/run_examples.py          # check + post + simulate, log in results/tmp/examples/
 ```
 
-## Results (measured on this machine, `run_examples.py`)
+## Results (v0.2 model, measured on this machine, `run_examples.py`)
 
-Machine: `opentether export --machine pro --yaw-map` (Pro, skid feet,
-mu 0.18, 8.2 kg) unless noted; default post options (feed-forward on,
-cut force 8 N at 25 deg, torque 60 N*mm, yaw model `lag`, tau 1.5 s).
-Contour error = distance of the simulated bit (dynamics.simulate) from the
-ORIGINAL path, cutting samples only. raw = CAM path as is; post = the
-post-processed G-code, simulated without wrench feed-forward; ideal =
-dynamics' wrench-level feed-forward on the raw path (reference).
+Machine: `opentether export --machine pro --yaw-map` (Pro, ball feet,
+mu 0.03, 10.5 kg, posts 400 mm out, sheet origin (400, 400), 500 N/mm
+posts) unless noted; default post options (feed-forward on, cut force 8 N
+at -45 deg for the clockwise RT0701C, torque 60 N*mm, yaw model `free`,
+planner accel 100 mm/s^2, Klipper corners with scv 0.5). Contour error =
+distance of the simulated bit (dynamics.simulate) from the ORIGINAL path,
+cutting samples only. raw = CAM path as is; post = the post-processed
+G-code, simulated without wrench feed-forward; ideal = dynamics'
+wrench-level feed-forward on the raw path (reference).
 
 | job (origin, anchor frame) | check | sim. motion | raw mean / p95 / max | post mean / p95 / max | ideal p95 | reduction mean / p95 |
 |---|---|---|---|---|---|---|
-| calibration_square (1342.5, 750) | OK, margin 34 N | 124 s (whole job) | 0.062 / 0.176 / 0.262 | 0.0020 / 0.0071 / 0.058 | 0.0038 | 97 % / 96 % |
-| vcarve_inch_sample (1354, 782) | OK, margin 36 N | 86 s (whole job) | 0.068 / 0.189 / 0.227 | 0.0032 / 0.0122 / 0.067 | 0.0088 | 95 % / 94 % |
-| sheet_nesting_4x8 (250, 250), first 121 s: side L holes + slot, near the left sheet edge | OK, min margin 0.5 N | 121 s | 0.128 / 0.409 / 0.509 | 0.042 / 0.147 / 0.180 | 0.0087 | 67 % / 64 % |
-| sheet_nesting_4x8 (250, 250), lines 765-1165: top panel (40 mm helical hole + outside profile with tabs) | | 202 s | 0.161 / 0.805 / 1.007 | 0.033 / 0.091 / 0.163 | 0.144 | 79 % / 89 % |
-| pen_plot_sample, **Lite** (1280, 717), `--cut-force 0 --torque 0` | OK, margin 32 N | 181 s | 0.106 / 0.176 / 0.216 | 0.0045 / 0.0178 / 0.095 | 0.0165 | 96 % / 90 % |
+| calibration_square (1492.5, 900) | OK, margin 29 N loaded (32 N at rest) | 134 s (whole job) | 0.081 / 0.132 / 0.177 | 0.0051 / 0.021 / 0.112 | 0.016 | 94 % / 84 % |
+| vcarve_inch_sample (1504, 932) | OK, margin 31 N loaded (33 N) | 109 s (whole job) | 0.083 / 0.147 / 0.174 | 0.0047 / 0.015 / 0.027 | 0.016 | 94 % / 90 % |
+| sheet_nesting_4x8 (400, 400), first 124 s: side L holes + slot, near the left sheet edge | NOT OK: support lost; OK with `--support-extend 150`, margin 0.4 N loaded (7.2 N) | 124 s | 0.137 / 0.412 / 0.458 | 0.011 / 0.027 / 0.150 | 0.026 | 92 % / 93 % |
+| sheet_nesting_4x8 (400, 400), lines 765-1165: top panel (40 mm helical hole + outside profile with tabs) | | 207 s | 0.154 / 0.491 / 0.798 | 0.010 / 0.033 / 0.096 | 0.032 | 93 % / 93 % |
+| pen_plot_sample, **Lite** (1430, 867), `--cut-force 0 --torque 0` | OK, margin 27.5 N loaded (30 N) | 194 s | 0.019 / 0.032 / 0.078 | 0.0038 / 0.014 / 0.059 | 0.013 | 79 % / 57 % |
+| sheet_nesting_4x8, **skid feet** (mu 0.18), first 124 s | NOT OK: 25 out-of-bounds ranges under load (-8.8 N) and support lost | 124 s | 0.243 / 0.804 / 0.847 | 0.051 / 0.192 / 0.222 | 0.014 | 79 % / 76 % |
 
-All errors in mm. Simulation runtime is about 0.3 s per second of motion
-(3 cases: about 40 s for the calibration square).
+All errors in mm. Simulation runtime is about 1-1.7 s per second of motion
+for 3 cases on a loaded machine (16 parallel jobs were running).
 
 Check details:
 
-* calibration_square: 1.66 m cut, 1.54 m rapids, est. 2.2 min, cut levels
-  -0.5 / -0.75 / -1.5; warning: G28 dropped (lines 95, 97).
+* calibration_square: 1.66 m cut, 1.54 m rapids, est. 2.4 min (accel 100,
+  scv 0.5), cut levels -0.5 / -0.75 / -1.5; warning: G28 dropped (lines 95,
+  97). Post: 100 lines -> 551 lines, shift max 0.22 mm (mean 0.11).
 * vcarve_inch_sample: inch input converted (feeds 30/60 in/min -> 762/1524
-  mm/min), 1.76 m cut, est. 1.5 min, depth -7.62 mm.
-* sheet_nesting_4x8: 120.6 m cut, 10.0 m rapids, est. 88 min motion
-  (+ 3 s dwell, 1 tool change), 7 cut levels (-3.05 ... -18.3, tabs at -14),
-  min tension margin 0.5 N (all inside). Pod overhang up to 84 mm along the
-  sheet edges, a foot leaves the sheet in 51 ranges (OK for the Pro, which
-  can level; the Lite would tip). Post: 1171 lines -> 15091 lines in 0.49 s,
-  shift max 1.92 mm (mean 0.65), none capped.
-* The nest keeps the parts 60 mm from the sheet edges because the four
-  sheet corners are outside the workspace. Moving the same job 25 mm toward
-  the BL corner (`--origin 225 225`) gives 13 OUT-OF-BOUNDS ranges (worst
-  -1.7 N at anchor (285, 282)) and exit code 1. On the Lite (no yaw map)
-  the 60 mm keep-out is not enough: 13 ranges, worst -0.9 N.
-  The CAM's usual end move `G0 X0 Y0` (to the sheet corner) is also outside
-  the workspace; the generator parks at the sheet centre instead.
+  mm/min), 1.76 m cut, est. 1.9 min, depth -7.62 mm.
+* sheet_nesting_4x8: 120.6 m cut, 10.0 m rapids, est. 93 min motion
+  (+ 3 s dwell, 1 tool change), 7 cut levels (-3.05 ... -18.3, tabs at
+  -14). The parts sit 60 mm from the sheet edges, so the pod body overhangs
+  by up to 108 mm and its ball feet (118 mm from the bit) leave the sheet:
+  `check` reports SUPPORT LOST in 51 ranges and exits 1. Offcuts of the
+  stock thickness around the sheet (`--support-extend 150`) make it OK.
+  The whole sheet is inside the workspace now (posts 400 mm out): min
+  margin 7.2 N at rest and 0.4 N under the expected load (ball friction +
+  8 N cut in the motion direction). Post: 1171 lines -> 14415 lines in
+  1.2 s, shift max 1.1 mm (mean 0.32), none capped.
+* With skids (mu 0.18) the same nest has 25 ranges near the sheet edges
+  where the lines cannot hold friction + cut force (worst -8.8 N), and the
+  post-processor caps the shift at 2 mm on 3474 points.
 
 Post-processor speed (`make_examples.py --bench`): a 100 008-line
-3D-raster job (0.5 mm segments) in 0.87 s = 115 000 lines/s. Small files
+3D-raster job (0.5 mm segments) in 0.88 s = 114 000 lines/s. Small files
 are dominated by the compliance grid (about 1 ms per 100 mm node:
-0.03 s for the calibration square, 0.49 s for the full-sheet nest).
+0.09 s for the calibration square, 1.2 s for the full-sheet nest).
 
-solve-cal on `calibration_data_sample.json`: converged in 9 iterations,
-rms 0.016 mm, quality "good", anchor errors vs. truth 0.44 / 0.27 / 0.37 mm
-(BR / TR / TL). `calibrate-sim --machine pro --trials 10`: shape error p95
-median 0.54 mm, worst 1.27 mm; scale mean 129 ppm, std 155 ppm, max 334
-ppm; 10/10 converged.
+solve-cal on `calibration_data_sample.json` (default: EA fitted because
+every pose has two levels, posts not fitted): converged in 9 iterations,
+rms 0.019 mm, quality "good", anchor errors vs truth 0.25 / 0.59 / 0.40 mm
+(BR / TR / TL), EA 36.0 kN: the effective series stiffness of the line
+(true 40.5 kN), the 400 N/mm posts and the stepper spring. With
+`--fit-post`: 11 iterations, rms 0.017 mm, anchor errors 0.27 / 0.69 /
+0.48 mm, EA 41.6 kN, posts 332 N/mm (true 400; the fit also carries the
+stepper compliance).
 
-## Why the nest gains less than the small jobs
+`calibrate-sim --machine pro --trials 10` (simcal.run_experiment: one
+tension level, EA and posts not fitted, true posts 500 N/mm): shape error
+p95 median 0.55 mm, worst 1.09 mm; scale mean 172 ppm, std 232 ppm, max
+589 ppm; 7/10 converged. It does not use the v0.2 two-level recording yet
+(docs/simulation.md, A8).
 
-Near the sheet edges the line stiffness is low and strongly couples x, y
-and yaw (K_x,psi about 5500 N*mm/mm at anchor (620, 480)). A position-only
-shift cannot set the yaw moment, so the pod's yaw moves with the load, and
-how fast it moves depends on the foot friction model. The post-processor
-models the yaw as a first-order lag (tau 1.5 s, fitted to dynamics.py);
-`--yaw-model free|held` are the two limits. With dynamics.py's yaw friction
-(a Coulomb torque mu*N*100 mm that is independent of translation) the
-yaw is much stickier than for a sliding pod. In a temporary copy of the
-simulator with sliding-consistent yaw friction (not committed), the
-`--yaw-model free` G-code reached 86 % (nest, first part) and 96-97 %
-(200 mm square + circle 850 mm off-centre) mean-error reductions. The
-ideal wrench feed-forward is not affected because it controls the yaw moment
-through the tension distribution.
+## Why the edge jobs gain less
+
+Near the sheet edges the line stiffness is low and couples x, y and yaw
+strongly. A position-only shift cannot set the yaw moment. With
+`--yaw-model free` (default since v0.2) the post uses the settled yaw,
+which matches the per-foot friction plant: at the nominal machine the
+off-centre contour p95 drops 3-5x against the old `lag` model
+(docs/simulation.md, A1). The remaining gap to the ideal wrench
+feed-forward is largest with skids (0.19 vs 0.014 mm p95 on the nest),
+where the friction load is 6x that of ball feet.

@@ -1,11 +1,16 @@
 """Monte Carlo robustness of cutting accuracy and sensitivity analysis.
 
 One *sample* is one physical machine: a set of uncertain parameters (line
-EA, friction, mass, cutting load, collar heights, stock thickness, load-cell
-errors, internal length, drum-scale drift) plus a calibration run on that
-machine (opentether.simcal machinery: true anchors +-15 mm from nominal,
-noisy payouts and load cells, tape measurement, Levenberg-Marquardt with the
-NOMINAL model). The calibrated model then drives the true plant:
+EA, post stiffness, friction, mass, cutting load, collar heights, stock
+thickness, load-cell errors, internal length, drum-scale drift) plus a
+calibration run on that machine (opentether.simcal machinery: true anchors
++-15 mm from nominal, noisy payouts and load cells, tape measurement,
+Levenberg-Marquardt with the NOMINAL model). v0.2 calibration ('v02'):
+every pose recorded at two pretension levels (15 / 45 N), global EA factor
+and post compliance fitted, controller model from simcal.estimated_machine;
+'v01' = one level, EA and posts not fitted (rigid). The recorded payouts
+include the stepper rotor lag (the firmware does not pay it out). The
+calibrated model then drives the true plant:
 
     G-code (200 mm square + 60 mm circle, work frame)
       -> post.post_process_ex(calibrated model, nominal friction / cut force)
@@ -30,8 +35,8 @@ from .calibration import CalData, CalOptions, calibrate, plan_poses, tape_from_a
 from .config import CORNERS, Machine, load_machine
 from .gcode import ParseOptions, parse
 from .jobs import contour_error_segments, plan_program
-from .post import MachineBundle, PostOptions, WorkFrame, post_process_ex
-from .simcal import TruthModel, measure, perturbed_truth
+from .post import MachineBundle, PostOptions, WorkFrame, cut_angle, post_process_ex
+from .simcal import TruthModel, estimated_machine, measure, perturbed_truth
 
 SQUARE = 200.0
 RADIUS = 60.0
@@ -51,10 +56,9 @@ def job_gcode(feed_mm_min=2000.0, doc=3.0, plunge_mm_min=300.0, size=SQUARE, rad
 def locations(m: Machine, edge_inset=350.0, corner_inset=450.0):
     """Nine job centres (anchor frame): centre, four edge midpoints and four
     near-corner spots. Defaults: square edge 250 mm from the sheet edge and
-    350-550 mm from the sheet corner, which is where the Lite can still hold
-    the nominal cutting load (mu 0.18 skids + 8 N) with every line >= t_min
-    (statics.force_capacity); closer to the edges the lines go slack under
-    load (see sim/run_robustness.py, loaded workspace)."""
+    350-550 mm from the sheet corner (same places as the v0.1 campaign; with
+    v0.1 posts 250 mm out this was where the Lite could still hold skid
+    friction + 8 N, see sim/run_robustness.py, loaded workspace)."""
     o, S = m.sheet_origin, m.sheet_size
     c = o + S / 2
     e, k = edge_inset, corner_inset
@@ -80,10 +84,11 @@ class Param:
 
 PARAMS = [
     Param("EA_rel", -0.30, 0.30, 0.0, "-", "line axial stiffness EA, relative error"),
-    Param("mu_k", 0.10, 0.30, 0.18, "-", "kinetic friction of the skids (post assumes 0.18)"),
+    Param("post_k", 300.0, 1000.0, 500.0, "N/mm", "post stiffness (config / nominal 500 N/mm)"),
+    Param("mu_k", 0.10, 0.30, 0.18, "-", "kinetic friction of the feet (range per foot type, MU_RANGE)"),
     Param("mass_rel", -0.15, 0.15, 0.0, "-", "pod mass (and inertia), relative error"),
     Param("cut_force", 0.0, 20.0, 8.0, "N", "mean cutting force (post assumes 8 N)"),
-    Param("cut_angle_off", -40.0, 40.0, 0.0, "deg", "cutting force direction vs the assumed 25 deg"),
+    Param("cut_angle_off", -40.0, 40.0, 0.0, "deg", "cutting force direction vs the assumed (post) angle"),
     Param("router_torque", 0.0, 300.0, 60.0, "N*mm", "router reaction torque (post assumes 60 N*mm)"),
     Param("anchor_sigma", 0.0, 15.0, 15.0, "mm", "true post positions vs nominal before calibration"),
     Param("scale_drift", 0.0, 1e-3, 0.0, "-", "drum scale drift after calibration (per line, +-)"),
@@ -94,14 +99,24 @@ PARAMS = [
     Param("internal_err", -20.0, 20.0, 0.0, "mm", "internal line length error"),
 ]
 PNAMES = [p.name for p in PARAMS]
+# kinetic friction range and the value the post-processor assumes, per foot type
+MU_RANGE = {"skid": (0.10, 0.30, 0.18), "ball": (0.015, 0.06, 0.03)}
 
 
-def sample_params(rng, n):
-    return [{p.name: float(rng.uniform(p.lo, p.hi)) for p in PARAMS} for _ in range(n)]
+def params_for(feet="skid"):
+    """PARAMS with the friction range of the foot type."""
+    lo, hi, nom = MU_RANGE[feet]
+    return [Param(p.name, lo, hi, nom, p.unit, p.what + f" [{feet}]") if p.name == "mu_k" else p
+            for p in PARAMS]
 
 
-def nominal_params():
-    return {p.name: p.nominal for p in PARAMS}
+def sample_params(rng, n, feet="skid"):
+    ps = params_for(feet)
+    return [{p.name: float(rng.uniform(p.lo, p.hi)) for p in ps} for _ in range(n)]
+
+
+def nominal_params(feet="skid"):
+    return {p.name: p.nominal for p in params_for(feet)}
 
 
 # ------------------------------------------------------------ true machine
@@ -118,15 +133,26 @@ class Instance:
 
 
 def make_instance(nominal: Machine, prm: dict, seed: int, perfect_cal=False,
-                  nx=7, ny=4, tape_sigma=1.0, sigma_q=0.02) -> Instance:
+                  nx=7, ny=4, tape_sigma=1.0, sigma_q=0.02, feet=None, cal="v02",
+                  t_refs=(15.0, 45.0)) -> Instance:
+    """One true machine + its calibration. feet: 'ball' / 'skid' (default:
+    nominal.foot_type); cal: 'v02' (two pretension levels, EA factor and
+    post compliance fitted), 'v02ea' (two levels, EA factor only, posts
+    rigid in the fit) or 'v01' (one level, rigid posts, config EA)."""
     rng = np.random.default_rng(seed)
+    feet = nominal.foot_type if feet is None else feet
+    nominal = nominal.copy(foot_type=feet)
     truth = perturbed_truth(nominal, rng, anchor_sigma=prm["anchor_sigma"])
     tm = truth.machine.copy()
     tm.EA = nominal.EA * (1 + prm["EA_rel"])
+    tm.anchor_stiffness = float(prm.get("post_k", nominal.anchor_stiffness))
     tm.mass = nominal.mass * (1 + prm["mass_rel"])
     tm.inertia_z = nominal.inertia_z * (1 + prm["mass_rel"])
-    tm.friction_skid = prm["mu_k"]
-    tm.foot_type = "skid"
+    tm.foot_type = feet
+    if feet == "ball":
+        tm.friction_ball = prm["mu_k"]
+    else:
+        tm.friction_skid = prm["mu_k"]
     tm.stock_thickness = nominal.stock_thickness + prm["stock_err"]
     tm.internal_length = nominal.internal_length + prm["internal_err"]
     # collars were set from the entered (nominal) stock thickness
@@ -139,32 +165,44 @@ def make_instance(nominal: Machine, prm: dict, seed: int, perfect_cal=False,
     A3 = np.array(A3)
     drift = rng.uniform(-1, 1, tm.n) * prm["scale_drift"]
     tm_truth = TruthModel(tm, truth.offsets, truth.scales)
-    cal = {}
+    cal_info = {}
     bias = rng.uniform(-1, 1, tm.n) * prm["lc_bias"]
     if perfect_cal:
         est = nominal.with_anchors(truth.machine.anchors_xy)
+        est.EA, est.anchor_stiffness = tm.EA, tm.anchor_stiffness
         bundle = MachineBundle(est, truth.offsets.copy(), truth.scales.copy(), None, "perfect")
     else:
         poses = plan_poses(nominal, nx, ny)
+        levels = list(t_refs) if cal in ("v02", "v02ea") else None
         q, T, _ = measure(tm_truth, poses, rng, sigma_q=sigma_q, sigma_T=prm["lc_noise"],
-                          anchors=A3, bias_T=bias)
+                          anchors=A3, bias_T=bias, t_refs=levels)
+        # the steps the firmware reports lag the drum by the stepper rotor lag
+        Fs, d0, _, _ = D.stepper_params(tm)
+        T_true = np.clip(T - bias, 0.0, None)
+        q = q - d0 * np.arcsin(np.clip(T_true / Fs, 0, 1)) / truth.scales
+        pg = np.repeat(poses, len(levels), axis=0) if levels else poses
         tape = tape_from_anchors(truth.machine.anchors_xy, tape_sigma, rng)
-        res = calibrate(nominal, CalData(poses, q, T, tape),
-                        CalOptions(sigma_q=max(sigma_q, 0.02), sigma_tape=max(tape_sigma, 0.1)))
-        est = nominal.with_anchors(res.anchors)
-        bundle = MachineBundle(est, res.offsets, res.scales, None, "calibrated")
+        opt = CalOptions(sigma_q=max(sigma_q, 0.02), sigma_tape=max(tape_sigma, 0.1),
+                         fit_EA=cal in ("v02", "v02ea"), fit_post=cal == "v02")
+        res = calibrate(nominal, CalData(pg, q, T, tape), opt)
+        est = estimated_machine(nominal, res)
+        bundle = MachineBundle(est, res.offsets, res.scales, None, f"calibrated {cal}")
         aerr = np.array([np.linalg.norm(res.anchors[c] - truth.machine.anchors_xy[c]) for c in CORNERS])
-        cal = {"anchor_err_rms_mm": float(np.sqrt(np.mean(aerr ** 2))), "rms_mm": res.rms_mm,
-               "scale_err_ppm_rms": float(np.sqrt(np.mean(((res.scales / truth.scales) - 1) ** 2)) * 1e6),
-               "converged": bool(res.converged)}
-    return Instance(tm_truth, tm, A3, drift, bundle, cal, bias, prm["lc_noise"])
+        cal_info = {"anchor_err_rms_mm": float(np.sqrt(np.mean(aerr ** 2))), "rms_mm": res.rms_mm,
+                    "scale_err_ppm_rms": float(np.sqrt(np.mean(((res.scales / truth.scales) - 1) ** 2)) * 1e6),
+                    "converged": bool(res.converged), "EA_factor": float(res.EA_factor),
+                    "EA_err_rel": float(est.EA / tm.EA - 1),
+                    "post_k_fit": (None if not math.isfinite(est.anchor_stiffness) else float(est.anchor_stiffness)),
+                    "post_k_true": float(tm.anchor_stiffness), "cal": cal}
+    return Instance(tm_truth, tm, A3, drift, bundle, cal_info, bias, prm["lc_noise"])
 
 
 def tension_trim(inst: Instance, prm: dict, xy, rng=None, iters=2, n_avg=16):
     """Load-cell tension trim at rest at xy (not in firmware v0.1): read the
     tensions (bias + noise averaged over n_avg samples), lengthen lines that
-    carry more than planned by (T_meas - T_plan) L0 / EA, repeat. Returns
-    the per-line length correction to add to every command of the job."""
+    carry more than planned by (T_meas - T_plan) * (L0 / EA + 1 / k_post)
+    (the model's series compliance of line and post), repeat. Returns the
+    per-line length correction to add to every command of the job."""
     rng = rng or np.random.default_rng(0)
     m = inst.bundle.machine
     pose = np.array([[xy[0], xy[1], 0.0]])
@@ -172,14 +210,15 @@ def tension_trim(inst: Instance, prm: dict, xy, rng=None, iters=2, n_avg=16):
     cfg = plant_config(inst, prm)
     P = D._Plant([inst.plant], [cfg])
     f = cfg.plant_L0_map
+    comp = L0[0] / m.EA + (1.0 / m.anchor_stiffness if math.isfinite(m.anchor_stiffness) else 0.0)
     delta = np.zeros(m.n)
     for _ in range(iters):
         L0t = f(L0 + delta)
         p = D._equilibrium(P, L0t, pose.copy())
-        T, _, _ = P.lines(p, np.zeros((1, 3)), L0t)
+        T, _, _ = P.lines(p, np.zeros((1, 3)), L0t, iters=20)
         Tm = T[0] + (inst.lc_bias if inst.lc_bias is not None else 0.0) \
             + rng.normal(0, inst.lc_noise / math.sqrt(n_avg), m.n)
-        delta = delta + (Tm - Tp[0]) * L0[0] / m.EA
+        delta = delta + (Tm - Tp[0]) * comp
     return delta
 
 
@@ -200,7 +239,10 @@ def payout_map(inst: Instance):
 
 
 # --------------------------------------------------------------- the runs
-def post_options(mu=None, cut_force=8.0, cut_angle=25.0, torque=60.0, feedforward=True, **kw):
+def post_options(mu=None, cut_force=8.0, cut_angle=None, torque=60.0, feedforward=True, **kw):
+    """Post-processor options for the studies (v0.2 defaults: yaw 'free',
+    cut angle from the clockwise spindle, Klipper planner accel 100 /
+    scv 0.5; no dwell, no header)."""
     return PostOptions(feedforward=feedforward, mu=mu, cut_force=cut_force, cut_angle_deg=cut_angle,
                        router_torque=torque, spinup_dwell=0.0, header=False, **kw)
 
@@ -213,12 +255,16 @@ def planned_job(bundle: MachineBundle, origin, gcode, popt: PostOptions):
         prog2 = parse(pr.text, ParseOptions(chord_tol=popt.chord_tol, rapid_feed=popt.rapid_feed))
     else:
         prog2 = prog
-    t, xy, v, c = plan_program(prog2.items, frame, popt.surface_z, popt.accel)[:4]
+    t, xy, v, c = plan_program(prog2.items, frame, popt.surface_z, popt.accel, corner_model=popt.corner_model,
+                               square_corner_velocity=popt.square_corner_velocity)[:4]
     return t, xy, v, c
 
 
-def plant_config(inst: Instance | None, prm: dict, dt=5e-4, **kw):
-    a = dict(dt=dt, mu=prm["mu_k"], cut_force=prm["cut_force"], cut_angle_deg=25.0 + prm["cut_angle_off"],
+def plant_config(inst: Instance | None, prm: dict, dt=5e-4, assumed_angle=None, **kw):
+    """Plant SimConfig: true friction / cutting load (angle = the post's
+    assumed angle + cut_angle_off), true machine, anchors and payout."""
+    base = cut_angle(PostOptions()) if assumed_angle is None else assumed_angle
+    a = dict(dt=dt, mu=prm["mu_k"], cut_force=prm["cut_force"], cut_angle_deg=base + prm["cut_angle_off"],
              router_torque=prm["router_torque"])
     if inst is not None:
         a.update(true_machine=inst.plant, plant_anchors=inst.anchors3, plant_L0_map=payout_map(inst))
@@ -248,6 +294,10 @@ def part_metrics(res: D.SimResult, centre, size=SQUARE, radius=RADIUS, zero_offs
     err = contour_error_segments(RA, RB, Q)
     out = {"contour_p50": float(np.median(err)), "contour_p95": float(np.percentile(err, 95)),
            "contour_max": float(err.max()), "n": int(len(err))}
+    T = res.tensions[sel]
+    out.update({"T_min": float(T.min()), "T_max": float(T.max()),
+                "stepper_slip_steps": res.info.get("stepper_slip_steps", 0),
+                "foot_lift_steps": res.info.get("foot_lift_steps", 0)})
     zero = np.zeros(2) if zero_offset is None else np.asarray(zero_offset, float)
     # square sides (away from the corners)
     on_sq = np.maximum(np.abs(Q[:, 0]), np.abs(Q[:, 1])) > h - 3
@@ -256,7 +306,8 @@ def part_metrics(res: D.SimResult, centre, size=SQUARE, radius=RADIUS, zero_offs
     for name, axis, val in (("bottom", 1, -h), ("top", 1, h), ("left", 0, -h), ("right", 0, h)):
         o = 1 - axis
         m = (np.abs(S[:, axis] - val) < 3) & (np.abs(S[:, o]) < h - 15)
-        if m.sum() < 10:
+        if m.sum() < 10:          # path more than 3 mm off: no dimensions (lost control)
+            out["lost"] = True
             return out
         a, b = np.polyfit(S[m, o], S[m, axis], 1)        # axis = a * other + b
         lines[name] = (a, b)
@@ -281,10 +332,6 @@ def part_metrics(res: D.SimResult, centre, size=SQUARE, radius=RADIUS, zero_offs
         R = math.sqrt(k + x0 * x0 + y0 * y0)
         rr = np.hypot(C[:, 0] - x0, C[:, 1] - y0)
         out.update({"circle_dD": float(2 * R - 2 * radius), "roundness": float(rr.max() - rr.min())})
-    T = res.tensions[sel]
-    out.update({"T_min": float(T.min()), "T_max": float(T.max()),
-                "stepper_slip_steps": res.info.get("stepper_slip_steps", 0),
-                "foot_lift_steps": res.info.get("foot_lift_steps", 0)})
     return out
 
 
@@ -303,21 +350,24 @@ def zero_error(inst: Instance, prm: dict, xy):
 
 
 def run_instance(variant: str, prm: dict, seed: int, locs=None, perfect_cal=False, dt=5e-4,
-                 popt: PostOptions | None = None, gcode=None, cfg_kw=None, trim=False):
+                 popt: PostOptions | None = None, gcode=None, cfg_kw=None, trim=False, feet=None,
+                 cal="v02"):
     """Calibrate one machine and cut the test job at every location (one
     lock-step batch). Returns a dict with params, calibration stats and the
     metrics per location."""
     t0 = time.time()
     nominal = load_machine(variant)
-    inst = make_instance(nominal, prm, seed, perfect_cal=perfect_cal)
+    feet = nominal.foot_type if feet is None else feet
+    inst = make_instance(nominal, prm, seed, perfect_cal=perfect_cal, feet=feet, cal=cal)
     L = locations(nominal)
     names = list(L) if locs is None else list(locs)
     popt = popt or post_options()
     gcode = gcode or job_gcode()
+    ang = cut_angle(popt)
     runs, trims = [], {}
     for nm in names:
         t, xy, v, c = planned_job(inst.bundle, L[nm], gcode, popt)
-        cfg = plant_config(inst, prm, dt, **(cfg_kw or {}))
+        cfg = plant_config(inst, prm, dt, assumed_angle=ang, **(cfg_kw or {}))
         if trim:
             d = tension_trim(inst, prm, xy[0], np.random.default_rng(seed + 17))
             base_map = cfg.plant_L0_map
@@ -326,8 +376,8 @@ def run_instance(variant: str, prm: dict, seed: int, locs=None, perfect_cal=Fals
         runs.append(D.Run(inst.bundle.machine, t, xy, v, c, cfg))
     res = D.simulate_batch(runs)
     z0 = zero_error(inst, prm, nominal.sheet_origin + ZERO_INSET)
-    out = {"variant": variant, "seed": seed, "params": prm, "cal": dict(inst.cal, zero_err=z0.tolist()),
-           "loc": {}, "seconds": 0.0}
+    out = {"variant": variant, "feet": feet, "seed": seed, "params": prm,
+           "cal": dict(inst.cal, zero_err=z0.tolist()), "loc": {}, "seconds": 0.0}
     for nm, r in zip(names, res):
         out["loc"][nm] = part_metrics(r, L[nm], zero_offset=z0)
         out["loc"][nm]["T_rest_min"] = float(r.tensions[0].min())

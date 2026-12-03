@@ -1,31 +1,29 @@
-# OpenTether design (v0.1)
+# OpenTether design (v0.2)
 
 OpenTether is an open, mostly printed CNC router in the GORDIX form factor:
 one pod that sits on the stock and moves itself with lines to four corner
-posts. Nothing in the setup is bigger than the pod and a bag of posts, so it
-stores on a shelf and turns any flat surface plus a sheet into a 4 x 8 ft CNC.
+posts. It stores on a shelf; any flat surface plus a sheet becomes a 4 x 8 ft
+CNC.
 
-Two builds share one pod, CAD, firmware and toolchain:
+Status: **design and simulation only; nothing has been built.** v0.2 follows
+an independent review (`docs/review/review-v0.1.md`, response in
+`docs/review/response-v0.2.md`) and a robustness campaign
+(`docs/simulation.md`). Where the two disagree with v0.1, v0.2 is the
+current state.
 
-| | **Lite** | **Pro** |
+| | **Lite** | **Pro** (recommended) |
 |---|---|---|
 | lines | 4 (one deck) | 8 (two decks, 80 mm apart) |
 | controller | Manta M5P + CB1 + Pico | Manta M8P v2 + CB1 + EBB42 + Pico |
-| pod mass (CAD estimate, with router) | 7.3 kg | 10.1 kg |
-| parts cost, no router (bom/BOM.md) | about $530 | about $730 |
-| upgrade path | add the upper deck later | |
-
-Every number in this file comes from `sim/run_studies.py`
-(`results/summary.json`) unless stated otherwise. All of it is simulation of
-a machine that has not been built yet; see "What has to be proven on
-hardware".
+| pod mass with Makita RT0701C | 7.7 kg | 10.5 kg |
+| parts cost incl. router (docs/shopping-list.md) | about $1,250 (estimate) | about $1,480 |
 
 ## 1. Architecture
 
 ```
           post (TL)                                   post (TR)
              o.                                       .o
-               ' .  line (UHMWPE 1.5 mm)          . '
+               ' .  line (UHMWPE 1.5-1.75 mm)     . '
                    ' .                        . '
                       +------- pod --------+
                       | drums+load cells   |   lines leave from exit pulleys
@@ -38,214 +36,184 @@ hardware".
           post (BL)                                   post (BR)
 ```
 
-* **Pod** (280 x 328 x ~220 mm): base plate on four feet (UHMW skids or ball
-  transfer units), one or two decks of four winch modules, a 50 mm Z axis in
-  the middle carrying a 65 mm trim router (pen and laser plugs share the
-  clamp), electronics bays on the left and right, dust shoe under the base.
-* **Winch module** (per line): NEMA17 -> 12T:60T spur gears (5:1) -> printed
-  helically grooved drum (r = 20.75 mm, 26 turns = 3.39 m) -> three-roller
-  tension sensor on a 5 kg load cell -> fairlead -> vertical exit pulley at the
-  pod corner. Holding torque at the drum supports about 90 N per line.
-  Resolution is 0.008 mm of line per microstep.
-* **Posts**: corner brackets clamp to the spoilboard and cantilever a 12 mm
-  post 250 mm out in x and y from each stock corner. Collars set the line
-  heights to stock thickness + 60 (+ 140). Lines hook to swivel rings, so their
-  extension passes through the post axis.
-* **Control**: Klipper on a CB1 with a custom `opentether` kinematics in C,
-  load cells read by Klipper on a Pico, procedures in an `[opentether]`
-  module. Host tools (`opentether` CLI) do calibration solving, G-code
-  post-processing with load feed-forward, job checks and simulation.
+* **Pod** (280 x 328 x ~220 mm): base plate on four 25 mm ball transfer
+  units (UHMW skids optional), one or two decks of four winch modules, 50 mm
+  Z axis carrying a Makita RT0701C (pen and laser plugs share the 65 mm
+  clamp), electronics bays left and right, dust shoe under the base.
+* **Winch module** (per line): NEMA17 (17HS19-2004S1, 1.5 A) -> GT2 9 mm
+  belt, 16T : printed 96T (6:1) -> self-traversing drum on an 8 mm REX shaft
+  (a follower tooth in the empty groove advances the drum one pitch per
+  turn, so the line leaves from a fixed point) -> three-roller tension
+  sensor on a 5 kg load cell -> fairlead -> vertical exit pulley at the pod
+  corner. Slip force about 115 N, line limit 80 N, 0.0068 mm of line per
+  microstep.
+* **Posts**: braced truss (25 mm tube mast, six 2020 struts on three feet),
+  about 1,900 N/mm modelled, standing 400 mm out from each stock corner in x
+  and y. Collars set the line heights to stock + 60 (+ 140); lines hook to
+  swivel rings so their extension passes through the post axis.
+* **Control**: Klipper on a CB1 with the `opentether` kinematics in C
+  (geometry, tension distribution, post compliance, drum model),
+  load cells read by Klipper on a Pico, procedures and a load-cell watchdog
+  in `[opentether]`. Router mains through a 24 V-coil contactor with
+  no-volt release and a 2-NC E-stop (`docs/wiring.md`). Host tools
+  (`opentether` CLI): calibration solving, G-code post-processing with load
+  feed-forward, job checks (including loaded workspace and support),
+  simulation.
 
 ## 2. Decisions and why
 
 ### 2.1 Lines on drums instead of belts on spools
-GORDIX uses fiberglass belts; Maslow 4 uses steel-cored belts on spools and
-measures length with an encoder on a toothed roller. On a stepper-driven
-machine a spool's radius changes as the belt layers build up, which makes
-the payout per step change with how much belt is on the spool. A single-layer
-grooved drum keeps the radius constant, so payout is linear in steps. The
-remaining fleet-angle effect (the departure point walks 52 mm along the drum)
-is deterministic and in the model. UHMWPE braid is cheap, light, works on
-16 mm pulleys and is stiffer than a 9 mm GT2 belt (assumed EA 45 kN vs about
-25 kN measured for 9 mm fiberglass GT3). The kinematics keep a generic drum
-model, so a belt-spool winch can be added by adding a buildup term.
-*Risk:* UHMWPE creeps under sustained load; at 30 N on a 1.5 mm braid (about
-1-2 % of break load) creep should be small but must be measured.
+A spool's radius grows as belt layers build up, so payout per step drifts.
+A single-layer grooved drum keeps the radius constant. v0.1 used a fixed
+drum, which the review showed gives a 17 deg fleet angle (grooved drums
+tolerate 2-4 deg); v0.2 makes the drum self-traversing. **Open issue:** the
+56 mm drum stroke does not fit the bay at its end positions
+(`cad/opentether_cad/winch_calc.py`). Candidate fixes for the bench
+prototype: 1.8 mm groove pitch with 1.5 mm line, a bigger drum with a
+stronger motor, or moving the departure point.
 
 ### 2.2 Lines at the pod corners (GORDIX) instead of at the bit (Maslow)
-Corner attachment gives yaw stiffness against router reaction torque and
-uneven friction, and it allows the compact cantilevered posts. The cost is
-that yaw and tension balance couple: away from the centre the lines can only
-balance with uneven tensions. That is what sets the workspace (2.4).
+Corner attachment gives yaw stiffness and allows compact posts. It couples
+yaw and tension balance, which limits the usable area near the edges.
 
 ### 2.3 Eight lines (Pro) vs four (Lite)
-* **Stiffness doubles.** Median minimum stiffness over the sheet: Pro
-  40.5 N/mm, Lite 20.2 N/mm. Worst point: 12.0 vs 6.0 N/mm.
-* **Coverage does not change** (97.0 % of the full sheet for both). Tension
-  feasibility scales with the line count, so doubling the lines does not
-  enlarge the area.
-* **Leveling is new.** With two line heights the Pro can apply a pitch/roll
-  moment at zero net force and move the table reaction under the pod by up to
-  about 116 mm (x) / 64 mm (y) at the sheet centre and 56-65 mm near a corner.
-  The Lite's shift is zero. So the Pro can stay level with part of its base
-  hanging over the sheet edge or a cut-out. The GORDIX reviewer had to pack
-  scrap around small parts to avoid exactly that (research.md).
-  `tension_distribution(..., rows=LEVELING)` takes the target moment; the
-  firmware currently commands zero moment (centred reaction). Driving it from
-  the job's cut-out map is on the roadmap.
+* Stiffness doubles: median minimum stiffness 33 N/mm (Pro) vs 17 N/mm (Lite).
+* Robustness: in the Monte Carlo (A4 in simulation.md) a line went slack
+  during the cut in 6 of 576 Pro runs vs 76 of 576 Lite runs (ball feet).
+  After a line break the Pro moves 0.5-0.9 mm, the Lite 4.6-15 mm.
+* Leveling: the Pro can shift the table reaction under the pod by about
+  50-100 mm, which helps over a cut-out under one foot. It does **not** let
+  the pod hang further over the sheet edge than the Lite (simulated); keep
+  the support surface around the sheet (`check` enforces it).
+* Recommendation: **build the Pro.** The Lite works with ball feet and
+  modest cuts, but its margins are thin.
 
-### 2.4 Post layout and line force
-Usable fraction of the full 2440 x 1220 sheet (Pro, yaw 0):
+### 2.4 Post layout, line force and the loaded workspace
+v0.1 quoted 97 % of the sheet at zero load. What matters is the area where
+every line stays inside its tension window while resisting friction and
+cutting force in any direction. Share of the full 2440 x 1220 sheet with
+8 N cutting force, posts 400 mm out, t_max 80 N:
 
-| posts out | t_max 60 N | 90 N | 120 N |
-|---|---|---|---|
-| 150 mm | 68 % | 78 % | 80 % |
-| 200 mm | 78 % | 85 % | 89 % |
-| **250 mm** | 84 % | **96 %** | 98 % |
-| 300 mm | 94 % | 99 % | 99.8 % |
-| 400 mm | 99 % | 100 % | 100 % |
+| | ball feet | skids |
+|---|---|---|
+| Pro | 97 % | 81 % |
+| Lite | 89 % | 61 % |
 
-Chosen: posts 250 mm out, 90 N per line. That gives 96-97 % of the sheet; the
-missing parts are the extreme corners. The `check` command rejects jobs that
-reach them. Moving the posts to 300 mm gives 99 %; the bracket supports
-either.
+Hence v0.2: posts 400 mm out (footprint about 3.24 x 2.02 m), ball feet by
+default, t_max 80 N matched to the motor (the v0.1 90 N exceeded what 1.2 A
+could hold). `opentether check` tests each job against the loaded workspace
+in its actual motion directions.
 
 ### 2.5 Mirror-symmetric line routing
-Each line reaches its corner pulley running along x, and the four corners are
-mirror images. A pinwheel routing (all lines wrapping clockwise) looks neater,
-but the pulley-radius offsets then all add the same way, which creates a yaw
-bias. Coverage drops from 97 % to 77 %.
+Pinwheel routing adds the pulley-radius offsets into a yaw bias; it loses
+10 % of the sheet at v0.2 geometry (23 % at v0.1). Kept mirror-symmetric.
 
-### 2.6 Flex compensation and the tension distribution in the step generator
-With position-controlled steppers on a redundant cable robot, pretension
-pulls a purely geometric model off position (Klipper discourse, research.md).
-`kin_opentether.c` solves the tension distribution (improved closed form,
-3 or 5 wrench rows) for every pose and commands the **unstretched** length
-that gives those tensions. With a correct model the pod lands on the target
-with the planned tensions; tests check this to 1e-5 mm. Cost: 0.44 us per
-step-generator call for 8 lines, 0.23 us for 4, measured on the dev Mac.
+### 2.6 Flex and post compensation in the step generator
+`kin_opentether.c` solves the tension distribution for every pose, deflects
+the posts by their line pulls, and commands the unstretched line length that
+yields those tensions. Matches the Python reference to 1e-6 mm. Cost: about
+0.8 us per call for 8 lines with compliant posts (dev Mac; the CB1 is
+slower, estimated up to about 1 s of CPU per second at 50 mm/s).
 
-### 2.7 Yaw is a free coordinate
-The bit is on the pod's yaw axis, so rotating the pod does not move the cut.
-The firmware takes psi from a smooth yaw map that keeps every line inside its
-tension window where yaw 0 would not. After smoothing it adds about one
-percentage point of coverage. It is cheap, and it is all zero where it is not
-needed.
+### 2.7 Yaw is free
+The bit is on the yaw axis, so yaw does not move the cut. The firmware takes
+yaw from a smooth map; the post-processor assumes the pod yaws freely while
+sliding, which the per-foot friction model shows (2-5x lower edge error than
+the v0.1 assumption).
 
-### 2.8 Friction is the main error source; feed-forward fixes most of it
-The pod slides on skids (mu 0.18 assumed) and lags its command by
-K^-1 * mu * m * g. At the sheet centre the static lag is 0.44 mm (Pro) and
-0.64 mm (Lite) in the soft direction; the p95 over the sheet is 1.3 / 1.9 mm.
-Ball-transfer feet (mu 0.03) cut that to 0.07 / 0.11 mm but dip into cut
-slots. Because friction opposes the direction of motion, which is known, the
-post-processor shifts the G-code XY by the predicted lag (docs/toolchain.md).
+### 2.8 Friction, cutting force and feed-forward
+Klipper's kinematics only know positions, so `opentether post` shifts the
+G-code XY by the predicted lag (friction plus cutting force from a chip-load
+model for the RT0701C, direction set by its clockwise rotation; **the sign
+must be checked on hardware**). Recommended starting cuts (6.35 mm 2-flute,
+birch ply, speed dial 1 = 10k rpm): Pro 2000-3000 mm/min x up to 6 mm;
+Lite on ball feet 2000 mm/min x 5 mm (simulation.md A7).
 
-Dynamic simulation, 200 mm square + 60 mm circle, 33 mm/s, 8 N cutting force,
-contour error p95 (mm):
+### 2.9 Calibration
+The machine records payouts and tensions at 28 poses (7 x 4), each at two
+pretension levels (15 and 45 N, 1 s averages), and solves for anchors, line
+offsets, drum scales, the line stiffness EA (needs the two levels) and
+optionally post compliance. Samples at one pose are tied. Three findings
+shape the procedure:
+* **Scale needs the tape.** From line lengths alone the overall scale is
+  nearly unobservable; the GORDIX-style tape measurement of post distances
+  fixes it (no tape: 2-5 mm shape error p95).
+* **EA must be fitted.** With EA 20 % wrong and not fitted, shape error rises
+  from about 0.2 to 1-3 mm. With the two-level fit, EA comes out within about
+  3 % at 0.3 N load-cell noise.
+* **Trim before every job.** A rest tension trim (`TETHER_TRIM`, run by
+  `START_JOB`) matters: without it 141 of 576 simulated Pro runs had a line go
+  slack; with it and the current calibration, 6.
 
-| | Pro centre | Pro near BL | Lite centre | Lite near BL |
+### 2.10 Klipper
+Klipper runs any number of steppers across several MCUs, reads load cells
+natively, has input shaping, and its kinematics run on the host in C. Its
+CNC gaps (G20, G54-G59, cutter compensation, canned cycles) are handled by
+the post-processor and macros.
+
+## 3. Predicted accuracy (Monte Carlo, simulation.md A4)
+
+64 simulated machines x 9 places on the sheet per column, each machine with
+random errors (EA +-30 %, friction, mass, cut force 0-20 N and direction,
+router torque, anchor placement, drum scale drift, collar and stock height,
+load-cell noise and bias, post stiffness 300-1000 N/mm), calibrated with the
+v0.2 procedure, then cutting a 200 mm square and a circle through the
+post-processor. Median / p95 over runs, mm:
+
+| | Pro, ball feet | Pro, skids | Lite, ball feet | Lite, skids |
 |---|---|---|---|---|
-| skids, no compensation | 0.19 | 0.61 | 0.33 | 0.95 |
-| skids, feed-forward with friction 30 % and cut force 50 % wrong | 0.08 | 0.12 | 0.13 | 0.17 |
-| ball feet, no compensation | 0.11 | 0.35 | 0.20 | 0.65 |
-| ball feet, feed-forward (model wrong) | 0.04 | 0.09 | 0.08 | 0.20 |
+| square side length error | 0.14 / 0.38 | 0.14 / 0.40 | 0.24 / 0.93 | 0.25 / 1.00 |
+| circle diameter error | 0.12 / 0.38 | 0.13 / 0.39 | 0.23 / 0.85 | 0.23 / 0.89 |
+| part shape error (p95 per run) | 0.15 / 0.33 | 0.16 / 0.35 | 0.27 / 0.72 | 0.29 / 0.80 |
+| path error incl. placement (p95 per run) | 0.52 / 1.18 | 0.54 / 1.21 | 0.75 / 1.77 | 0.76 / 1.89 |
+| runs with a line below 1 N while cutting | 6 / 576 | 5 / 576 | 76 / 576 | 215 / 576 |
 
-The post-processor's XY-shift version (what Klipper can execute) reached
-0.007 mm p95 on the centre test with an exact model and 64-89 % reduction
-near the sheet edges (examples/README.md). Near the edges, x, y and yaw
-couple, and an XY shift cannot set the yaw moment; a wrench input to the
-kinematics would close that gap (roadmap).
+For comparison GORDIX states +-0.5 mm and Maslow 4 +-0.5 mm. The largest
+remaining drivers are drum-scale drift, cutting-force size and direction,
+and load-cell noise (A5): measure them first.
 
-### 2.9 Calibration: auto-calibrate shape, tape-measure scale
-The machine measures payouts and tensions at a grid of poses and solves for
-anchors, line offsets, per-drum scale and every pose
-(Levenberg-Marquardt, numpy only, runs on the CB1). One finding drives the
-setup procedure: **from line lengths alone the overall scale is nearly
-unobservable** (lengths and anchors can grow together). The GORDIX-style tape
-measurement of post distances fixes it.
+## 4. Setup and homing (what "homing" means here)
 
-Monte Carlo (8 trials, true anchors +-15 mm from nominal, drum radii
-+-0.4 %), shape error p95 after zeroing on the stock / scale error:
+1. `TETHER_ZERO`: reel each line at reduced current until its terminal seats
+   on the exit-pulley stop (absolute length).
+2. `TETHER_DEPLOY`: pay out for hooking (fixed length or pull-to-extend).
+3. Hook lower then upper lines; set collars with the gauge block.
+4. `TETHER_TENSION`: take up slack, solve the pose, mark XY homed.
+5. `TETHER_TAPE`: post-to-post distances, four sides and a diagonal.
+6. `TETHER_CALIBRATE` (first time on a layout): 28 poses x 2 levels.
+7. Jog the cross laser to the stock origin, `G92 X0 Y0`, `TOUCH_OFF_Z`.
+8. `START_JOB` (runs `TETHER_TRIM`), cut.
+9. Power loss: `TETHER_RESTORE` (router off, Z homed and raised first),
+   then `TETHER_RESUME_JOB`.
 
-| | Lite | Pro |
-|---|---|---|
-| 15 poses + tape (1 mm) | 0.63 mm / 125 ppm | 0.54 mm / 117 ppm |
-| 28 poses + tape (1 mm) | 0.20 mm / 90 ppm | 0.27 mm / 148 ppm |
-| 28 poses + tape (0.5 mm) | 0.16 mm / 53 ppm | 0.20 mm / 78 ppm |
-| 28 poses, no tape | 1.53 mm / 1248 ppm | 2.84 mm / 2349 ppm |
+## 5. What has to be proven on hardware (in this order)
 
-So the default is 28 poses (7 x 4) plus tape. 100 ppm means 0.1 mm over 1 m.
-A cut-and-measure scale check (examples/calibration_square.nc) can trim the
-scale further.
+1. **Winch module on the bench**: drum winding and the traverse stroke (open
+   issue 2.1), belt tooth jump at 80 N (only 4.8 teeth in mesh on the 16T),
+   follower tooth wear, zero seat.
+2. **Line EA and creep**: 2 / 5 / 8 kg on 3 m for 24 h.
+3. **Load cells**: three-roller sensor linear within 1 N from 5-80 N; noise
+   after 1 s averaging (target <= 0.3 N); temperature drift.
+4. **Drum scale drift** over full payout cycles (largest error driver).
+5. **Friction** of ball feet and skids on your sheet; slot-crossing dips.
+6. **Post stiffness** with a force gauge and dial indicator (target >= 500 N/mm).
+7. **Safety chain**: E-stop kills router and motion, host-loss test, watchdog
+   trip with a line unhooked at low tension (commissioning list in wiring.md).
+8. **Calibration and test cuts**: examples/calibration_square.nc at 9 places;
+   compare with section 3.
+9. **Cutting force direction**: cut with feed-forward sign +-; keep the better one.
 
-### 2.10 Klipper as the motion stack
-FluidNC (Maslow) and grblHAL cap the number of independent motors below
-8 + Z for this kinematics. Klipper already has cable-robot heritage (`winch`),
-runs any number of steppers across several MCUs with shared clocks, reads
-load cells natively, has input shaping, and its kinematics run on the host
-in C, where an 8-line tension solve per step is cheap. Its CNC gaps are G20,
-G54-G59, cutter compensation and canned cycles. The host post-processor and
-macros fill them: units are converted, G54 is ignored with a notice and the
-work origin comes from G92, and cutter compensation and canned cycles are
-rejected.
+## 6. Roadmap
 
-## 3. Setup and homing model (what "homing" means here)
-
-There are no end stops in XY. The sequence (firmware README, operation.md):
-
-1. **Zero**: `TETHER_ZERO` reels each line until its terminal seats on the
-   exit-pulley stop (tension jump), which gives an absolute length per line.
-2. **Deploy**: `TETHER_DEPLOY` pays out lines for hooking, either a fixed
-   length or pull-to-extend (the winch follows your pull).
-3. **Hook** lower then upper lines on the posts; set collars with the gauge.
-4. **Tension**: `TETHER_TENSION` takes up slack, brings the mean tension to
-   t_ref, solves the pose and marks XY homed.
-5. **Tape**: enter BL-BR, BR-TR, TR-TL, TL-BL and a diagonal
-   (`TETHER_TAPE`).
-6. **Calibrate**: `TETHER_CALIBRATE` runs 28 poses (7 x 4; duration not yet measured on hardware) and
-   writes the result to the machine file. It only needs repeating when the
-   posts move.
-7. **Work zero**: jog the cross laser to the stock corner, `G92 X0 Y0`; touch
-   off Z with the plate.
-8. **Power loss mid-job**: `TETHER_RESTORE` re-tensions, takes a few small
-   poses and re-solves only the line offsets with the anchors known. Then the
-   job resumes.
-
-## 4. What has to be proven on hardware (validation plan)
-
-1. **Line EA and creep**: hang 2 / 5 / 8 kg on 3 m of line and log stretch
-   for 24 h. Feeds `EA_N`.
-2. **Drum winding**: 26 turns wind and unwind in the groove without jumping
-   under 10-90 N; fleet model error < 0.05 mm over full payout (dial
-   indicator on the terminal).
-3. **Load cell sensor**: three-roller sensor linear within 1 N from 5-90 N,
-   with temperature drift checked.
-4. **Friction**: pull the pod with a force gauge on plywood and MDF, with
-   skids and ball feet, and fit mu. Measure slot-crossing dips.
-5. **Stiffness**: push the tensioned pod at the centre and corners with a
-   force gauge and dial indicator; compare with `results/workspace_pro.png`.
-6. **Calibration**: run TETHER_CALIBRATE, cut examples/calibration_square.nc
-   at 9 places on a sheet, and measure. The target is the simulated
-   0.2-0.3 mm p95 shape error and < 150 ppm scale.
-7. **Cutting**: 6.35 mm 2-flute in 18 mm birch ply, 3 mm DOC, 2000 mm/min,
-   with and without feed-forward; measure profile errors, check line tensions
-   stay in 8-90 N, and check for chatter (input shaper on the pod, ADXL345 on
-   the EBB42).
-8. **Pro leveling**: drive the pod 100 mm over the sheet edge with leveling on
-   and off.
-
-## 5. Roadmap after v0.1
-
-* Wrench feed-forward inside the kinematics (velocity-aware), so edge regions
-  get the full compensation, not just the XY shift.
+* Resolve the drum stroke packaging (2.1) from the bench results.
+* Wrench feed-forward inside the kinematics (velocity-aware), so edge
+  regions get the full compensation.
 * Job-aware leveling targets (known cut-outs).
-* Belt-spool winch option with buildup compensation.
-* Camera fiducials for stock registration; GORDIX-Studio-like image-to-path
-  in the web UI.
-* grblHAL/FluidNC port of the 4-line Lite for single-MCU builds.
+* Continuous tension trim while cutting (implemented, off by default).
+* grblHAL/FluidNC port of the Lite for single-MCU builds.
 
-## 6. Licences
+## 7. Licences
 
-Software and firmware: GPL-3.0-or-later (the Klipper module must be GPLv3).
-Hardware (CAD, BOM): CERN-OHL-S-2.0. Docs: CC BY-SA 4.0. No MPCNC (CC BY-NC-SA)
-or Maslow files are used.
+Code and firmware GPL-3.0-or-later, hardware CERN-OHL-S-2.0, docs CC BY-SA
+4.0 (`LICENSE`, `LICENSES/`). No MPCNC (CC BY-NC-SA), Maslow or GORDIX files
+are used.

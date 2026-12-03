@@ -14,7 +14,7 @@ import cadquery as cq
 
 from . import params as P
 from .common import box, cyl, cyl_between, ycyl, xcyl, hexprism, union_all, slot_z
-from .winch import layout, exit_block_bolts, sensor_bracket_bolt_z
+from .winch import layout, exit_block_bolts, sensor_bracket_bolt_z, motor_mount_bolts, motor_zone_x, motor_zone_z, MOUNT_X
 
 # vertical M4 tie-rod positions per TR quadrant (x, y)
 def tie_rods(p):
@@ -51,10 +51,12 @@ def deck_frame(p, lower=True) -> cq.Workplane:
          .close().extrude(6).translate((0, 0, zb)))
     f = f.union(g.cut(box(L["cell_x"] - 9, L["cell_x"] + 9, 0, 200, zb - 1, zb + 9)))
     # ---- holes
-    # drum axle (outer end) with boss outside and M3 pinch screw
-    f = f.union(ycyl(11, yo1, yo1 + 2.5, L["drum_x"], L["drum_z"]))
-    f = f.cut(ycyl(P.CLR["M8"] / 2, yo0 - 1, yo1 + 4, L["drum_x"], L["drum_z"]))
-    f = f.cut(cyl_between(1.7, L["drum_z"], L["drum_z"] + 12, L["drum_x"], yo1 + 1.0))
+    # drum shaft: outer 608 seat in the wall boss (self-traversing REX shaft).
+    # The boss bulges to |y| = 166 (outboard of the drum travel); the drum bay
+    # is locally wider than the 160 wall (see DESIGN_NOTES, drum sweep).
+    f = f.union(ycyl(13, yo1, 166.0, L["drum_x"], L["drum_z"]))
+    f = f.cut(ycyl(P.B608["od"] / 2 + P.PRESS / 2, 157.0, 164.0, L["drum_x"], L["drum_z"]))
+    f = f.cut(ycyl(P.CLR["M8"] / 2, yo0 - 1, 167.0, L["drum_x"], L["drum_z"]))
     # fixed rollers M5 + counterbores
     for x, z, kind in L["sr"]:
         if kind == "fixed":
@@ -69,8 +71,10 @@ def deck_frame(p, lower=True) -> cq.Workplane:
         for z in (cz1 + 7.0 - 2, L["cell_z"][0] + 6):
             f = f.cut(ycyl(P.CLR["M4"] / 2, yo0 - 1, yo1 + 1, x, z))
     # motor-mount rail holes (inserts)
-    for x in (18.0, 82.0, 50.0):
+    bot, top = motor_mount_bolts(p)
+    for x in bot:
         f = f.cut(cyl_between(P.INSERT["M4"] / 2, z0 - 28.5, z0 - 19, x, yi0 - 3))
+    for x in top:
         f = f.cut(cyl_between(P.INSERT["M4"] / 2, z0 + 43, z0 + 53, x, yi0 - 3))
     # bottom tie: sensor bracket M4
     # end wall: line window + exit block M4
@@ -97,9 +101,17 @@ def deck_frame(p, lower=True) -> cq.Workplane:
         # clearance for the ball-transfer adapter over the foot at (118, 118)
         fx, fy_ = p.feet[2]
         f = f.cut(box(xe0 - 3, xe1 + 5, fy_ - 24, fy_ + 24, zb - 1, zb + 19))
-    else:
-        # notch over the lower-deck gear tips is not needed (gear top < zb)
-        pass
+    # v0.2 GT2 belt drive: the NEMA17 sits low (outward-down of the drum, so
+    # the tight span passes under the load-cell yoke). Clear the rail for the
+    # motor body over the whole tension-slot travel and for the motor-mount
+    # extension that reaches down to z0 - 28; clear the top rail for the motor
+    # of the deck above.
+    xm0, xm1 = motor_zone_x(p)
+    zz0, zz1 = motor_zone_z(p)
+    f = f.cut(box(xm0, xm1, rail_y[0] - 1, yi0 + 0.5, zz0, z0 - 19.0))
+    f = f.cut(box(xm0 - 3.5, MOUNT_X[1] + 0.5, rail_y[0] - 1, rail_y[1] + 1, z0 - 28.5, z0 - 19.0))
+    dz_up = (p.levels[p.decks[-1]] - p.levels[p.decks[0]]) if len(p.decks) > 1 else 80.0
+    f = f.cut(box(xm0, xm1, rail_y[0] - 1, yi0 + 0.5, zz0 + dz_up, zt + 1))
     return f
 
 

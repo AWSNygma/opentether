@@ -12,4 +12,4 @@ The Klipper module in `firmware/klipper/` is meant to be loaded into Klipper
 No files from the MPCNC (V1 Engineering, CC BY-NC-SA 4.0), Maslow CNC or
 GORDIX/Cubiio are included. Ideas from them are credited in docs/research.md.
 
-Add the full licence texts before publishing.
+Full texts: `LICENSE` (GPL-3.0, the default for code) and `LICENSES/` (GPL-3.0-or-later, CERN-OHL-S-2.0, CC-BY-SA-4.0).

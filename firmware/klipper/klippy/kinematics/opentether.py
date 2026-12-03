@@ -23,7 +23,7 @@ except ImportError:     # unit tests outside klippy
 TAU = 2. * math.pi
 CORNERS = ("bl", "br", "tr", "tl")
 EVAL_HDR = 8
-EVAL_PER_LINE = 16
+EVAL_PER_LINE = 18
 XY_HOME_MSG = (
     "OpenTether has no X/Y endstops: the pod position comes from the line"
     " lengths. Run TETHER_HOME (or TETHER_RESTORE after a power loss, or"
@@ -66,6 +66,10 @@ class MachineModel:
         self.full_steps = int(w.get("full_steps", 200))
         self.microsteps = int(w.get("microsteps", 16))
         self.capacity = float(w.get("capacity", 0.))
+        # Post compliance: N/mm per post in xy, None/absent = rigid posts
+        k = d.get("anchor_stiffness")
+        self.anchor_stiffness = (float(k) if k is not None and float(k) > 0.
+                                 and math.isfinite(float(k)) else None)
         self.anchors_xy = {k: (float(v[0]), float(v[1]))
                            for k, v in d["anchors_xy"].items()}
         self.heights = {k: float(v) for k, v in
@@ -81,6 +85,12 @@ class MachineModel:
                 "anchor_json": [float(v) for v in l.get("anchor", [])]})
         self.names = [l["name"] for l in self.lines]
         self.n = len(self.lines)
+        # post index per line (lines on one corner post deflect together)
+        corners = []
+        for l in self.lines:
+            if l["corner"] not in corners:
+                corners.append(l["corner"])
+        self.posts = [corners.index(l["corner"]) for l in self.lines]
         if self.n < 3 or self.n > 8:
             raise MachineError("machine file: need 3..8 lines, got %d"
                                % (self.n,))
@@ -140,6 +150,11 @@ class MachineModel:
                 ax, ay, az, c, l["scale"])
             if ret:
                 raise MachineError("invalid line %s" % (l["name"],))
+        posts = ffi.new("int[]", self.posts)
+        k = self.anchor_stiffness
+        if lib.opentether_set_posts(shared, self.n, posts,
+                                    0. if k is None else k):
+            raise MachineError("invalid post / anchor_stiffness data")
         ym = self.yaw_map if use_yaw_map else None
         if ym:
             psi = ffi.new("double[]", [float(v) for v in ym["psi_rad"]])
@@ -160,7 +175,7 @@ class MachineModel:
 class LineEval:
     __slots__ = ("x", "y", "psi", "valid", "feasible", "wrap_ok",
                  "residual", "length", "free", "wrap", "T", "L0", "q",
-                 "theta", "pos", "u", "jac")
+                 "theta", "pos", "u", "jac", "defl")
 
 def _solve3(A, b):
     """Solve a 3x3 system (Gaussian elimination, partial pivoting)."""
@@ -191,17 +206,33 @@ class OTCore:
         self.model = model
         model.push(self.ffi, self.lib, self.shared, self.use_yaw_map,
                    offsets)
+        self.offsets = ([l["offset"] for l in model.lines] if offsets is None
+                        else [float(v) for v in offsets])
         self._size = self.lib.opentether_eval_size(model.n)
         self._buf = self.ffi.new("double[]", self._size)
+        self._tbuf = self.ffi.new("double[]", model.n)
+    def set_offset(self, i, c):
+        """Change one line offset in the C state (allowed while moving)."""
+        if self.lib.opentether_set_offset(self.shared, i, float(c)):
+            raise MachineError("invalid offset for line %d" % (i,))
+        self.offsets[i] = float(c)
     # -- evaluation
-    def eval(self, x, y, psi=None):
+    def eval(self, x, y, psi=None, tensions=None, t_ref=None):
         """All line states at (x, y) with psi from the yaw map (psi=None)
-        or the given psi."""
+        or the given psi.  tensions: use these (e.g. measured) instead of
+        the planned distribution for stretch and post deflection.  t_ref:
+        plan the distribution around this preferred tension."""
         lib, n = self.lib, self.model.n
         use_map = 1 if psi is None else 0
-        ret = lib.opentether_eval(self.shared, x, y,
-                                  0. if psi is None else psi, use_map,
-                                  self._buf, self._size)
+        tb = self.ffi.NULL
+        if tensions is not None:
+            tb = self._tbuf
+            for i in range(n):
+                tb[i] = float(tensions[i])
+        ret = lib.opentether_eval_ex(self.shared, x, y,
+                                     0. if psi is None else psi, use_map,
+                                     tb, 0. if t_ref is None else t_ref,
+                                     self._buf, self._size)
         b = self._buf
         e = LineEval()
         e.x, e.y, e.psi = b[0], b[1], b[2]
@@ -215,6 +246,7 @@ class OTCore:
          e.pos) = cols[:8]
         e.u = list(zip(cols[8], cols[9], cols[10]))
         e.jac = list(zip(cols[11], cols[12], cols[13]))
+        e.defl = list(zip(cols[16], cols[17]))
         return e
     def yaw(self, x, y):
         return self.lib.opentether_yaw(self.shared, x, y)
@@ -226,6 +258,12 @@ class OTCore:
         return dict(zip(keys, [int(v) for v in out]))
     def reset_stats(self):
         self.lib.opentether_reset_stats(self.shared)
+    def last_errors(self):
+        """((x, y) of the last invalid geometry, (x, y) of the last
+        infeasible evaluation) inside step generation."""
+        out = self.ffi.new("double[]", 4)
+        self.lib.opentether_get_last_errors(self.shared, out)
+        return (out[0], out[1]), (out[2], out[3])
     # -- drum model
     def drum_payout(self, theta):
         return self.lib.opentether_drum_payout(self.shared, theta)
@@ -235,10 +273,10 @@ class OTCore:
         """Stepper position (mm = theta * drum_radius) -> L0 of line i."""
         l = self.model.lines[i]
         q = self.drum_payout(pos / self.model.drum_radius)
-        return l["offset"] + l["scale"] * q
+        return self.offsets[i] + l["scale"] * q
     def position_from_unstretched(self, i, L0):
         l = self.model.lines[i]
-        q = (L0 - l["offset"]) / l["scale"]
+        q = (L0 - self.offsets[i]) / l["scale"]
         return self.drum_angle(q) * self.model.drum_radius
     def payout_from_position(self, pos):
         return self.drum_payout(pos / self.model.drum_radius)
@@ -248,10 +286,12 @@ class OTCore:
         """Pose (x, y, psi) from stepper positions (mm).
 
         Inverts drum model, scales and offsets to get unstretched lengths,
-        then Gauss-Newton on path lengths.  Line stretch uses `tensions`
-        (measured, N) if given, else the planned distribution at the
-        previous estimate (fixed point, `outer` passes).  Returns
-        (pose, rms_residual_mm, LineEval_at_pose)."""
+        then Gauss-Newton on path lengths.  Line stretch and post
+        deflection use `tensions` (measured, N) if given, else the planned
+        distribution at the previous estimate (fixed point, `outer`
+        passes; the path lengths then come from the same planned
+        evaluation as the inverse kinematics, so FK(IK(p)) = p exactly).
+        Returns (pose, rms_residual_mm, LineEval_at_pose)."""
         m = self.model
         L0 = [self.unstretched_from_position(i, p)
               for i, p in enumerate(positions)]
@@ -275,7 +315,7 @@ class OTCore:
             target = [L0[i] * (1. + T[i] / m.EA) - m.internal_length
                       for i in range(m.n)]
             for it in range(inner):
-                ev = self.eval(x, y, psi)
+                ev = self.eval(x, y, psi, tensions=tensions)
                 if not ev.valid:
                     raise MachineError("forward kinematics left the valid"
                                        " geometry")
@@ -291,7 +331,7 @@ class OTCore:
                 psi += dx[2]
                 if max(abs(dx[0]), abs(dx[1])) < tol and abs(dx[2]) < tol*1e-3:
                     break
-            ev = self.eval(x, y, psi)
+            ev = self.eval(x, y, psi, tensions=tensions)
             rms = math.sqrt(sum((ev.length[i] - target[i]) ** 2
                                 for i in range(m.n)) / m.n)
             # fixed point on the planned tensions: usually 2-3 passes
@@ -382,6 +422,10 @@ class OpenTetherKinematics:
                                               minval=0.)
         ffi_main, ffi_lib = chelper.get_ffi()
         self.core = OTCore(ffi_main, ffi_lib, model, self.use_yaw_map)
+        # Per-line offset trims (TETHER_TRIM): applied on top of the
+        # machine-file offsets c_i, kept across reloads, cleared when the
+        # drum references are re-established (zero / restore / calibrate)
+        self.offset_trim = [0.] * model.n
         if model.anchor_mismatch() > 0.01:
             logging.warning("opentether: per-line 'anchor' entries differ"
                             " from anchors_xy by %.3f mm; using anchors_xy",
@@ -436,17 +480,36 @@ class OpenTetherKinematics:
                      self.grid.nx, self.grid.ny, 100. * self.grid.fraction())
     def get_model(self):
         return self.core.model
-    def reload_machine(self, path=None, keep_pose=False):
+    def _trimmed_offsets(self, model):
+        return [l["offset"] + t for l, t in zip(model.lines, self.offset_trim)]
+    def set_offset_trim(self, trim, live=False):
+        """Set the per-line offset trims (mm, added to the file offsets).
+        live=False: motion must be idle (full push).  live=True: only the
+        offsets change, atomically per line (allowed while moving; keep
+        each change to about a microstep)."""
+        model = self.core.model
+        self.offset_trim = [float(v) for v in trim]
+        if live:
+            for i, c in enumerate(self._trimmed_offsets(model)):
+                if c != self.core.offsets[i]:
+                    self.core.set_offset(i, c)
+            return
+        self.toolhead.wait_moves()
+        self.core.set_model(model, offsets=self._trimmed_offsets(model))
+    def reload_machine(self, path=None, keep_pose=False, reset_trim=False):
         """Re-read the machine file and push it into the C state without a
         restart.  The steppers do not move; the pose is re-derived from the
-        current stepper positions with the new model (unless keep_pose)."""
+        current stepper positions with the new model (unless keep_pose).
+        reset_trim: drop the TETHER_TRIM offsets (after a calibration)."""
         self.toolhead.wait_moves()
         path = self.machine_path if path is None else path
         model = MachineModel.load(path)
         positions = self.get_line_positions()
         old_pose = self.current_pose() or self.pose
         self.machine_path = path
-        self.core.set_model(model)
+        if reset_trim or len(self.offset_trim) != model.n:
+            self.offset_trim = [0.] * model.n
+        self.core.set_model(model, offsets=self._trimmed_offsets(model))
         self._set_bounds()
         self.build_grid()
         if self.xy_homed and old_pose is not None and not keep_pose:
@@ -497,6 +560,10 @@ class OpenTetherKinematics:
         # Lines are no longer held: position is lost
         self.xy_homed = False
         self.z_limits = (1.0, -1.0)
+        if any(self.offset_trim):
+            self.offset_trim = [0.] * len(self.offset_trim)
+            model = self.core.model
+            self.core.set_model(model)
     def home(self, homing_state):
         axes = homing_state.get_axes()
         if 2 in axes:
@@ -547,6 +614,8 @@ class OpenTetherKinematics:
             "machine_file": self.machine_path,
             "workspace_fraction": round(self.grid.fraction(), 4),
             "kinematics_errors": self.core.stats(),
+            "anchor_stiffness": self.core.model.anchor_stiffness,
+            "offset_trim": [round(v, 4) for v in self.offset_trim],
         }
 
 def load_kinematics(toolhead, config):

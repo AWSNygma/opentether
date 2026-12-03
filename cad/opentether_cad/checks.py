@@ -15,11 +15,20 @@ from .common import tessellate, solid_of
 
 # intended contacts / fits (name patterns) excluded from interference checks
 INTENDED = [
-    ("nema17", "winch_pinion12"),        # D-shaft (placeholder shaft is round)
+    ("nema17", "gt2_pulley16"),          # motor shaft in the pulley bore
+    ("gt2_belt", "gt2_pulley16"),        # belt teeth in the pulley grooves (placeholder is a plain loop)
+    ("gt2_belt", "winch_pulley96"),
     ("nema17_z", "coupler_5_8"),
     ("lm8uu", "z_rod_8mm"),
     ("t8_nut", "t8_screw"),
     ("coupler_5_8", "t8_screw"),
+    ("rex_shaft_8mm", "winch_drum"),     # hex shaft drives the drum (sliding) - intended
+    ("rex_shaft_8mm", "winch_pulley96"), # hex shaft drives the pulley - intended
+    ("rex_shaft_8mm", "608"),            # shaft runs in the bearing bore
+    ("608", "winch_motor_mount"),        # inner 608 press seat in the boss
+    ("608", "deck_frame"),               # outer 608 press seat in the wall boss
+    ("608", "winch_axle_spacer"),        # spacer bears on the 608 inner race
+    ("winch_axle_spacer", "rex_shaft_8mm"),
 ]
 PRESS_FIT_TOL = 3.0      # mm3, press-fit bearing seats etc.
 
@@ -221,7 +230,8 @@ def as_modeled(p, built, insts):
     envelope = dict(x=[round(min(xs), 1), round(max(xs), 1)], y=[round(min(ys), 1), round(max(ys), 1)],
                     z=[round(min(zs), 1), round(max(zs), 1)])
     out = dict(variant=p.variant, exit_pulleys=exits, fleet_distance=round(geo["fleet_distance"], 3),
-               fleet_distance_toml=p.fleet, internal_length=round(geo["internal_length"], 2),
+               fleet_distance_toml=p.fleet, drum_setback=round(geo["drum_setback"], 2),
+               internal_length=round(geo["internal_length"], 2),
                internal_length_toml=p.internal_length_toml,
                internal_length_diff=round(geo["internal_length"] - p.internal_length_toml, 2),
                drum_departure=dict(x=geo["departure_x"], z=geo["departure_z"], side="bottom"),

@@ -12,6 +12,7 @@ from .common import box, cyl, cyl_between, ycyl, xcyl, tube, hexprism, union_all
 PORT_XY = (100.0, 0.0)
 PORT_OUT_Z = 70.0
 BAY_X = 138.0
+NOTCH_Y = 14.2          # |y| of the NEMA17 notch in the dust elbow (motor body from 14.5)
 
 
 def dust_shoe(p) -> cq.Workplane:
@@ -59,6 +60,14 @@ def dust_elbow(p) -> cq.Workplane:
     e = outer.cut(inner)
     # socket over the shoe stub
     e = e.union(tube(23, 20.2, 10, (x0, y0, z_start - 4))).union(tube(23, 17, 4, (x0, y0, z_start + 2)))
+    # v0.2: notch for the NEMA17 bodies of the right-hand modules (motor at
+    # |y| >= 14.5, over the full tension-slot travel). The notch stays outside
+    # the 34 mm bore (checked in tests/test_cad.py).
+    from .winch import motor_zone_x, motor_zone_z
+    xm0, xm1 = motor_zone_x(p, margin=0.5)
+    zz0, zz1 = motor_zone_z(p, margin=0.5)
+    for sy in (-1, 1):
+        e = e.cut(box(xm0, xm1, sy * NOTCH_Y, sy * 21.0, zz0, zz1))
     # hose spigot: 38 mm OD (1.5" hose), 30 long, outside the cover
     e = e.union(xcyl(19.0, BAY_X + 3.5, BAY_X + 36, y0, PORT_OUT_Z).cut(xcyl(16.5, BAY_X, BAY_X + 37, y0, PORT_OUT_Z)))
     e = e.union(xcyl(26, BAY_X + 3.5, BAY_X + 6, y0, PORT_OUT_Z).cut(xcyl(17, BAY_X, BAY_X + 7, y0, PORT_OUT_Z)))
@@ -116,19 +125,21 @@ def _bay_screw_z(p):
 
 
 def connector_panel(p, side="left") -> cq.Workplane:
-    """Panel for the bay cover opening: E-stop jack (16 mm), DC input (XT60 /
-    5.5x2.1 barrel), USB-B, 2 x GX12 aviation plugs."""
+    """Panel for the bay cover opening. v0.2 left panel: 22 mm latching mushroom
+    E-stop, 24 V DC input, USB-C and CAN (GX12). Mains (IEC inlet, fuse) and the
+    no-volt-release (NVR) router switch / contactor live in a separate external
+    box; only the E-stop's low-voltage contacts and the 24 V/data enter here."""
     s = -1 if side == "left" else 1
     cz = 52.0 if side == "left" else 128.0
     x0 = s * (BAY_X + 3.0)
     pnl = box(x0, x0 + s * 3.0, -44, 44, cz - 26, cz + 26)
     pnl = pnl.union(box(x0 - s * 3, x0, -31.6, 31.6, cz - 21.6, cz + 21.6))    # spigot into opening
     pnl = pnl.cut(box(x0 - s * 3.5, x0 - s * 0.0, -29.2, 29.2, cz - 19.2, cz + 19.2))
-    holes = [(-18, cz + 8, 8.1), (0, cz + 8, 6.1), (18, cz + 8, 6.1), (-18, cz - 9, 6.1), (5, cz - 9, 0)]
+    # holes: 22 mm E-stop (r11), 24 V DC (r6.1), USB-C (r5), CAN GX12 (r6.1)
+    holes = [(-18, cz + 9, 11.0), (14, cz + 10, 6.1), (-16, cz - 11, 5.0), (12, cz - 10, 6.1)]
     for y, zz, r in holes:
         if r:
             pnl = pnl.cut(xcyl(r, x0 - s * 4, x0 + s * 4, y, zz))
-    pnl = pnl.cut(box(x0 - s * 4, x0 + s * 4, 2, 18, cz - 15, cz - 3))   # XT60 / USB-B cut-out
     for y in (-38, 38):
         for zz in (cz - 16, cz + 16):
             pnl = pnl.cut(xcyl(P.CLR["M3"] / 2, x0 - s * 4, x0 + s * 4, y, zz))

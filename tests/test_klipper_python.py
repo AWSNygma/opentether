@@ -86,6 +86,13 @@ class FakePrinter:
         self.objects = {}
         self.cfgfile = cfgfile
         self.handlers = {}
+        self.shutdown_msgs = []
+
+    def is_shutdown(self):
+        return bool(self.shutdown_msgs)
+
+    def invoke_shutdown(self, msg):
+        self.shutdown_msgs.append(msg)
 
     def get_start_args(self):
         return {"config_file": str(self.cfgfile)}
@@ -272,7 +279,7 @@ def test_forward_kinematics_matches_opentether(env):
 def test_kinematics_class_basics(env, tmp_path):
     k, th, printer, _ = build_kin(env, tmp_path, "pro")
     assert len(k.line_steppers) == 8
-    assert k.axes_min[:2] == (0.0, 0.0) and k.axes_max[:2] == (2940.0, 1720.0)
+    assert k.axes_min[:2] == (0.0, 0.0) and k.axes_max[:2] == (3240.0, 2020.0)
     assert k.get_status(0)["homed_axes"] == ""
     # moves before locating the pod are refused
     with pytest.raises(CmdError, match="TETHER_HOME"):
@@ -466,7 +473,7 @@ def test_tension_monitor(env):
     _, _, _, ex = env
     mon = ex.TensionMonitor(["a", "b"], scale=2.0)
     got = []
-    mon.listeners.append(lambda i, t, v: got.append((i, t, v)))
+    mon.listeners.append(lambda i, t, v, c: got.append((i, t, v)))
     mon.on_samples(0, {"data": [[1.0, 1000.0, 5, 0], [1.05, 2000.0, 5, 0],
                                 [1.1, None, 5, 0]]})
     assert mon.tension(1) is None
@@ -506,7 +513,8 @@ class FakeGcmd:
         return default
 
     def get_int(self, k, default=KeyError, **kw):
-        return int(self.get_float(k, default))
+        v = self.get_float(k, default)
+        return None if v is None else int(v)
 
     def get(self, k, default=KeyError):
         return self.params.get(k, default)
@@ -521,6 +529,17 @@ class FakeGcmd:
 class FakeGcode:
     def __init__(self):
         self.commands = {}
+        self.scripts = []
+        self.raw = []
+
+    def run_script_from_command(self, script):
+        self.scripts.append(script)
+
+    def run_script(self, script):
+        self.scripts.append(script)
+
+    def respond_raw(self, msg):
+        self.raw.append(msg)
 
     def register_command(self, name, func, desc=None, **kw):
         old = self.commands.get(name)
@@ -601,3 +620,376 @@ def test_calibration_data_format(env, tmp_path):
     cmd = ot._solver_cmd("/tmp/data.json")
     assert cmd[1:5] == ["-m", "opentether.cli", "solve-cal", "/tmp/data.json"]
     assert cmd[5:] == ["--machine", k.machine_path, "-o", k.machine_path]
+
+
+# ------------------------------------------------- watchdog: sensor checks
+def _feed(wd, i, t0, values, counts=None, dt=0.0125):
+    for k, v in enumerate(values):
+        wd.on_sample(i, t0 + k * dt, v, None if counts is None else counts[k])
+
+
+def test_watchdog_sensor_integrity(env):
+    _, _, _, ex = env
+    trips = []
+    mk = lambda: ex.SafetyWatchdog(2, 3.0, 95.0, 0.1, lambda i, k, v: trips.append((i, k)))
+    rng = np.random.default_rng(0)
+    # healthy: noisy counts, plausible changes -> nothing
+    wd = mk()
+    _feed(wd, 0, 0.0, [30.0] * 200, list(rng.integers(1000, 2000, 200)))
+    assert not trips
+    # stuck: identical raw counts for 40 samples (0.5 s), even at rest
+    _feed(wd, 1, 0.0, [30.0] * 45, [777] * 45)
+    assert trips == [(1, "stuck")]
+    # saturated HX711
+    trips.clear()
+    wd = mk()
+    _feed(wd, 0, 0.0, [30.0, 30.0], [5, ex.HX711_SAT])
+    assert trips == [(0, "saturated")]
+    # erratic: two spikes (4 jumps > max_rate) within 1 s
+    trips.clear()
+    wd = mk()
+    vals = [30.0] * 10 + [80.0] + [30.0] * 10 + [80.0] + [30.0] * 3
+    _feed(wd, 0, 0.0, vals, list(range(len(vals))))
+    assert trips == [(0, "erratic")]
+    # one spike alone is only counted
+    trips.clear()
+    wd = mk()
+    vals = [30.0] * 10 + [80.0] + [30.0] * 100
+    _feed(wd, 0, 0.0, vals, list(range(len(vals))))
+    assert not trips and wd.events["erratic"] == 2
+    # dropouts: three gaps of > 4 sample periods within 2 s
+    trips.clear()
+    wd = mk()
+    for k, t in enumerate([0.0, 0.1, 0.2, 0.3]):
+        wd.on_sample(0, t, 30.0, k)
+    assert trips == [(0, "dropouts")]
+    # reported HX711 error counter increases -> immediate trip
+    trips.clear()
+    wd = mk()
+    wd.on_errors(1, 0, 0)
+    wd.on_errors(1, 0, 0)
+    assert not trips
+    wd.on_errors(1, 1, 0)
+    assert trips == [(1, "sensor error")]
+
+
+def test_watchdog_limits_with_counts(env):
+    _, _, _, ex = env
+    trips = []
+    wd = ex.SafetyWatchdog(2, 3.0, 95.0, 0.1, lambda i, k, v: trips.append((i, k, v)))
+    # overload is armed at rest too (motors near their slip force)
+    _feed(wd, 0, 0.0, [96.0] * 10, list(range(10)))
+    assert trips and trips[0][:2] == (0, "overload")
+    wd.reset()
+    trips.clear()
+    # slack only while moving
+    _feed(wd, 1, 5.0, [0.5] * 20, list(range(20)))
+    assert not trips
+    wd.moving = True
+    _feed(wd, 1, 6.0, [0.5] * 20, list(range(20)))
+    assert trips[0][:2] == (1, "slack")
+
+
+# --------------------------------------------- supervisor and trip actions
+class FakePwmTool:
+    """[pwm_tool router]: value + an MCU pin that records set_pwm calls."""
+
+    def __init__(self, value=0.0):
+        self.last_value = value
+        self.last_print_time = 0.0
+        self.calls = []
+        mcu = types.SimpleNamespace(estimated_print_time=lambda e: 100.0)
+        self.mcu_pin = types.SimpleNamespace(
+            get_mcu=lambda: mcu, set_pwm=lambda pt, v: self.calls.append((pt, v)))
+
+    def get_status(self, eventtime):
+        return {"value": self.last_value}
+
+
+def build_ot_connected(env, tmp_path, variant="lite", opts=None):
+    """[opentether] with the parts of klippy:connect that need no chelper."""
+    ot, k, th, mfile, gcode = build_extras(env, tmp_path, variant)
+    _, _, _, ex = env
+    if opts:
+        for key, v in opts.items():
+            setattr(ot, key, v)
+    m = k.get_model()
+    ot.watchdog = ex.SafetyWatchdog(m.n, m.t_min * 0.5, 95.0, 0.1, ot._safety_trip)
+    ot.monitor.listeners.append(ot.watchdog.on_sample)
+    ot.reactor = types.SimpleNamespace(monotonic=lambda: 10.0, register_callback=lambda cb: cb(10.0),
+                                       pause=lambda t: t, NOW=0.0)
+    ot.printer.get_reactor = lambda: ot.reactor
+    ot.printer.objects["mcu"] = types.SimpleNamespace(estimated_print_time=lambda e: e)
+    th.check_busy = lambda e: (e + 1.0, e, True)        # moving
+    return ot, k, th, gcode
+
+
+def test_trip_with_router_on_turns_it_off_then_shuts_down(env, tmp_path):
+    ot, k, th, gcode = build_ot_connected(env, tmp_path)
+    router = FakePwmTool(1.0)
+    ot.printer.objects["pwm_tool router"] = router
+    assert ot._spindle_on()
+    ot.watchdog.trip(0, "slack", 1.0, 10.0)
+    # off scheduled at estimated print time + margin, outside the queue
+    assert router.calls == [(100.0 + ot.router_off_margin, 0.0)]
+    assert router.last_value == 0.0
+    assert ot.printer.shutdown_msgs and "slack" in ot.printer.shutdown_msgs[0]
+
+
+def test_trip_router_off_job_pauses_procedure_aborts(env, tmp_path):
+    ot, k, th, gcode = build_ot_connected(env, tmp_path)
+    ot.printer.objects["pwm_tool router"] = FakePwmTool(0.0)
+    # printing (virtual_sdcard active), router off -> pause, no shutdown
+    ot.printer.objects["virtual_sdcard"] = types.SimpleNamespace(is_active=lambda: True)
+    ot.printer.objects["pause_resume"] = types.SimpleNamespace(
+        send_pause_command=lambda: gcode.scripts.append("<pause>"))
+    ot.watchdog.moving = True
+    ot.watchdog.trip(1, "overload", 99.0, 10.0)
+    assert not ot.printer.shutdown_msgs
+    assert gcode.scripts[:2] == ["<pause>", "PAUSE"]
+    # procedure running -> abort flag, the procedure raises at its next step
+    ot.watchdog.reset()
+    gcode.scripts.clear()
+    ot.busy = True
+    ot.watchdog.trip(2, "stale", 0.7, 10.0)
+    assert not gcode.scripts and ot.abort_msg
+    with pytest.raises(CmdError, match="stopped.*aborted"):
+        ot._check_abort()
+    ot.busy = False
+    # ACTION=shutdown always shuts down
+    ot.watchdog.reset()
+    ot.safety_action = "shutdown"
+    ot.watchdog.trip(0, "stuck", 30.0, 10.0)
+    assert ot.printer.shutdown_msgs
+
+
+def test_supervisor_stale_always_armed_and_plausibility(env, tmp_path):
+    ot, k, th, gcode = build_ot_connected(env, tmp_path, "lite")
+    th.set_position([1620.0, 1010.0, 0.0], homing_axes="xy")
+    n = k.get_model().n
+    ev = k.core.eval(1620.0, 1010.0)
+    # idle (not moving) and busy: a silent cell still trips "stale"
+    th.check_busy = lambda e: (e, e, True)
+    ot.busy = True
+    for i in range(n):
+        ot.monitor.on_samples(i, {"data": [[9.0, ev.T[i] / 9.80665e-3, i, 0]]})
+    ot.ready_time = 0.0
+    ot._supervise(9.2)
+    assert ot.watchdog.tripped is None
+    ot._supervise(9.6)
+    assert ot.watchdog.tripped[1] == "stale"
+    assert ot.abort_msg                  # busy -> procedure abort
+    # plausibility: moving, a cell reads 45 N too high for 0.5 s (sum off
+    # by more than 35 % of the planned sum, no single-line limit hit)
+    ot.busy = False
+    ot.abort_msg = None
+    ot.watchdog.reset()
+    th.check_busy = lambda e: (e + 1.0, e, False)
+    mr = types.SimpleNamespace(trapqs={"toolhead": types.SimpleNamespace(
+        get_trapq_position=lambda pt: ((1620.0, 1010.0, 0.0), 10.0))})
+    ot.printer.objects["motion_report"] = mr
+    t = 20.0
+    rng = np.random.default_rng(1)
+    for step in range(14):
+        for k_ in range(4):
+            t += 0.0125
+            for i in range(n):
+                T = ev.T[i] + (45.0 if i == 0 else 0.0)
+                ot.monitor.on_samples(i, {"data": [[t, T / 9.80665e-3, int(rng.integers(0, 1e6)), 0]]})
+        ot._supervise(t + 0.01)
+        if ot.watchdog.tripped:
+            break
+    assert ot.watchdog.tripped and ot.watchdog.tripped[1] == "implausible"
+
+
+def test_estop_button(env, tmp_path):
+    ot, k, th, gcode = build_ot_connected(env, tmp_path)
+    router = FakePwmTool(1.0)
+    ot.printer.objects["pwm_tool router"] = router
+    ot.estop_pin = "^PD3"
+    ot._estop_cb(1.0, 0)
+    assert not ot.printer.shutdown_msgs and ot.estop_pressed is False
+    ot._estop_cb(2.0, 1)
+    assert ot.estop_pressed and router.calls and "E-stop" in ot.printer.shutdown_msgs[0]
+
+
+def test_estop_pin_registers_button(env, tmp_path):
+    _, _, _, ex = env
+    k, th, printer, mfile = build_kin(env, tmp_path, "lite")
+    gcode = FakeGcode()
+    printer.objects["gcode"] = gcode
+    regs = []
+    printer.objects["buttons"] = types.SimpleNamespace(register_buttons=lambda pins, cb: regs.append((pins, cb)))
+    ot = ex.OpenTether(FakeConfig(printer, "opentether", {"opentether": {"estop_pin": "^PD3"}}))
+    assert regs and regs[0][0] == ["^PD3"] and regs[0][1] == ot._estop_cb
+
+
+def test_motor_disable_guards(env, tmp_path):
+    ot, k, th, gcode = build_ot_connected(env, tmp_path)
+    seen = []
+    ot.prev_stepper_enable = lambda g: seen.append(("enable", g.params))
+    ot.prev_restart = {"FIRMWARE_RESTART": lambda g: seen.append(("restart", g.params))}
+    # nothing tensioned yet: pass through
+    ot._cmd_set_stepper_enable(FakeGcmd({"STEPPER": "stepper_bl_lo", "ENABLE": 0}))
+    ot._cmd_guarded_restart("FIRMWARE_RESTART", FakeGcmd({}))
+    assert len(seen) == 2
+    th.set_position([1620.0, 1010.0, 0.0], homing_axes="xy")
+    with pytest.raises(CmdError, match="holds a line"):
+        ot._cmd_set_stepper_enable(FakeGcmd({"STEPPER": "stepper_bl_lo", "ENABLE": 0}))
+    ot._cmd_set_stepper_enable(FakeGcmd({"STEPPER": "stepper_z", "ENABLE": 0}))
+    ot._cmd_set_stepper_enable(FakeGcmd({"STEPPER": "stepper_bl_lo", "ENABLE": 1}))
+    ot._cmd_set_stepper_enable(FakeGcmd({"STEPPER": "stepper_bl_lo", "ENABLE": 0, "CONFIRM": 1}))
+    with pytest.raises(CmdError, match="backdrive"):
+        ot._cmd_guarded_restart("FIRMWARE_RESTART", FakeGcmd({}))
+    ot._cmd_guarded_restart("FIRMWARE_RESTART", FakeGcmd({"CONFIRM": 1}))
+    ot.printer.shutdown_msgs.append("M112")          # after M112: allowed
+    ot._cmd_guarded_restart("FIRMWARE_RESTART", FakeGcmd({}))
+    assert len(seen) == 7
+
+
+def test_procedures_refuse_with_router_on(env, tmp_path):
+    ot, k, th, gcode = build_ot_connected(env, tmp_path)
+    ot.printer.objects["pwm_tool router"] = FakePwmTool(1.0)
+    with pytest.raises(CmdError, match="M5"):
+        ot.cmd_TETHER_DEPLOY(FakeGcmd({"LINE": "bl_lo", "LENGTH": 5}))
+    with pytest.raises(CmdError, match="M5"):
+        ot.cmd_TETHER_RESTORE(FakeGcmd({}))
+
+
+# ----------------------------------------------------------- trim / resume
+def test_trim_update(env):
+    _, _, _, ex = env
+    k = [30.0, 45.0, 500.0]
+    d = ex.trim_update([3.0, -4.5, 0.0], k, sigma_T=1.0, sigma_c=0.2)
+    # damped LS: d = k e / (k^2 + (sigma_T/sigma_c)^2)
+    assert d[0] == pytest.approx(30 * 3.0 / (900 + 25))
+    assert d[1] == pytest.approx(45 * -4.5 / (2025 + 25))
+    assert d[2] == 0.0
+    # clipped to max_step including what this call already applied
+    d = ex.trim_update([30.0, -30.0], [30.0, 30.0], max_step=0.3, done=[0.25, 0.0])
+    assert d == pytest.approx([0.05, -0.3])
+
+
+GCODE = """; OpenTether job
+G21
+G90
+M3 S18000
+G0 X10 Y10
+G1 Z-3 F300
+G1 X50 Y10 F2000
+G1 X50 Y40
+TETHER_SAFETY
+G91
+G1 X5
+G90
+M8
+G2 X60 Y50 I5 J5 F1500
+G1 Z-6
+X70 Y55
+M5
+"""
+
+
+def test_scan_gcode_state(env):
+    _, _, _, ex = env
+    lines = GCODE.splitlines()
+    st = ex.scan_gcode_state(lines, line_no=8)
+    assert (st["x"], st["y"], st["z"]) == (50.0, 10.0, -3.0)
+    assert st["feed"] == 2000 and st["spindle"] and st["s"] == 18000 and st["absolute"]
+    assert st["text"] == "G1 X50 Y40"
+    assert st["position"] == sum(len(l) + 1 for l in lines[:7])
+    st2 = ex.scan_gcode_state(lines, position=st["position"])
+    assert st2["line"] == 8 and st2["x"] == 50.0
+    st = ex.scan_gcode_state(lines, line_no=17)
+    assert (st["x"], st["y"], st["z"]) == (70.0, 55.0, -6.0)    # incl. G91 X5, modal X Y
+    assert st["dust"] and st["feed"] == 1500 and st["text"] == "M5"
+    st = ex.scan_gcode_state(lines, line_no=12)
+    assert st["x"] == 55.0 and not st["absolute"]
+    assert ex.scan_gcode_state(["G20", "G0 X1"], line_no=3)["inch"]
+
+
+def test_resume_job(env, tmp_path):
+    ot, k, th, gcode = build_ot_connected(env, tmp_path)
+    gdir = tmp_path / "gcodes"
+    gdir.mkdir()
+    (gdir / "job.gcode").write_text(GCODE)
+    ot.printer.objects["virtual_sdcard"] = types.SimpleNamespace(
+        sdcard_dirname=str(gdir), is_active=lambda: False)
+    lines = GCODE.splitlines()
+    pos = sum(len(l) + 1 for l in lines[:7])
+    ot.checkpoint = {"file": "job.gcode", "position": pos, "work_offset": [1400.0, 800.0, -25.0],
+                     "pose": [1450.0, 810.0, 0.0], "reason": "shutdown"}
+    g = FakeGcmd({})
+    ot.cmd_TETHER_RESUME_JOB(g)                  # dry run
+    assert "dry run" in g.msgs[-1] and "line 8" in g.msgs[-1] and not gcode.scripts
+    with pytest.raises(CmdError, match="not located"):
+        ot.cmd_TETHER_RESUME_JOB(FakeGcmd({"CONFIRM": 1}))
+    th.set_position([1600.0, 900.0, 40.0], homing_axes="xyz")
+    ot.cmd_TETHER_RESUME_JOB(FakeGcmd({"CONFIRM": 1}))
+    sc = gcode.scripts
+    assert sc[:2] == ["G90", "G21"]
+    assert sc[2] == "G92 X200.0000 Y100.0000 Z65.0000"
+    assert sc[3] == "_OT_RAISE" and sc[4].startswith("G0 X50.0000 Y10.0000")
+    assert "M3 S18000" in sc and "G1 Z-3.0000 F300" in sc
+    assert sc[-3:] == ["M23 job.gcode", "M26 S%d" % pos, "M24"]
+    assert sc.index("M3 S18000") < sc.index("G1 Z-3.0000 F300") < sc.index("M24")
+    # explicit LINE= on another file keeps the current G92
+    gcode.scripts.clear()
+    ot.cmd_TETHER_RESUME_JOB(FakeGcmd({"FILE": "job.gcode", "LINE": 15, "CONFIRM": 1}))
+    assert not any(s.startswith("G92") for s in gcode.scripts) and "M8" in gcode.scripts
+
+
+def test_checkpoint_tick(env, tmp_path):
+    ot, k, th, gcode = build_ot_connected(env, tmp_path)
+    th.set_position([1600.0, 900.0, 40.0], homing_axes="xy")
+    sd = types.SimpleNamespace(is_active=lambda: True, file_path=lambda: "/g/job.gcode",
+                               file_position=1234)
+    ot.printer.objects["virtual_sdcard"] = sd
+    ot.printer.objects["gcode_move"] = types.SimpleNamespace(get_status=lambda e: {
+        "position": [1600.0, 900.0, 40.0, 0.0], "gcode_position": [200.0, 100.0, 5.0, 0.0]})
+    cbs = []
+    th.register_lookahead_callback = lambda cb: cbs.append(cb)
+    ot._checkpoint_tick(1.0, 50.0)
+    assert len(cbs) == 1 and ot.checkpoint is None
+    cbs[0](55.0)                                 # moves up to here end at t = 55
+    ot._checkpoint_tick(1.1, 54.0)
+    assert ot.checkpoint is None
+    ot._checkpoint_tick(1.2, 55.5)
+    cp = json.loads((tmp_path / "opentether_job.json").read_text())
+    assert cp["position"] == 1234 and cp["work_offset"] == [1400.0, 800.0, 35.0]
+    assert cp["reason"] == "periodic"
+    ot._handle_shutdown()
+    assert json.loads((tmp_path / "opentether_job.json").read_text())["reason"] == "shutdown"
+
+
+def test_solver_support_detection(env, tmp_path):
+    """The installed solve-cal is probed in a subprocess (never blocking
+    the reactor) for importability and the --fit-ea / --fit-post flags."""
+    ot, k, th, gcode = build_ot_connected(env, tmp_path)
+    import time as _time
+    ot.reactor.pause = lambda t: _time.sleep(0.01)
+    ot.reactor.monotonic = _time.monotonic
+    ok, flags, why = ot._solver_support()
+    assert ok, why
+    assert flags <= {"--fit-ea", "--fit-post"}
+    # a fake solver: reports the flags and records its command line
+    fake = tmp_path / "fakepy"
+    log = tmp_path / "args.txt"
+    fake.write_text("#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then exit 0; fi\n"
+                    "case \"$*\" in *--help*) echo 'usage: --fit-ea --fit-post'; exit 0;; esac\n"
+                    "echo \"$*\" > %s\nexit 0\n" % log)
+    fake.chmod(0o755)
+    ot.solver_python = str(fake)
+    ot._reload = lambda reset_trim=False: None
+    g = FakeGcmd({})
+    ot._run_solver(g, str(tmp_path / "data.json"), n_levels=2)
+    args = log.read_text()
+    assert "solve-cal" in args and "--fit-post" in args and "--fit-ea" in args
+    ot._run_solver(g, str(tmp_path / "data.json"), n_levels=1)
+    assert "--fit-ea" not in log.read_text() and "--fit-post" not in log.read_text()
+    # an older solve-cal without the flags: run without them, say so
+    fake.write_text(fake.read_text().replace("usage: --fit-ea --fit-post", "usage: --no-scales"))
+    g = FakeGcmd({})
+    ot._run_solver(g, str(tmp_path / "data.json"), n_levels=2)
+    assert "--fit" not in log.read_text()
+    assert any("line EA and post compliance not fitted" in msg for msg in g.msgs)

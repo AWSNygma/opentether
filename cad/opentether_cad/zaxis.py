@@ -85,10 +85,20 @@ def rod_holder_bottom(p) -> cq.Workplane:
     h = h.cut(cyl_between(P.Z_ROD["d"] / 2 + 0.1, p.z_rod_bottom, z1 + 23, rx, 0))
     h = h.cut(box(rx - 0.75, rx + 12, -0.75, 0.75, z1 + 8, z1 + 23))
     h = h.cut(ycyl(1.7, -12, 12, rx + 7, z1 + 17))
+    # v0.2 belt drive: the drum motors sit low over the holder wings (|y| >= 14.5);
+    # lower the wings under the motor zone and sink the M4 heads.
+    from .winch import motor_zone_x, motor_zone_z
+    xm0, xm1 = motor_zone_x(p)
+    zz0 = motor_zone_z(p)[0]
+    seat = z1 + 10
+    if zz0 < z1 + 14:
+        for sy in (-1, 1):
+            h = h.cut(box(xm0, xm1, sy * 13.5, sy * 41, zz0, z1 + 15))
+        seat = min(seat, zz0 - 4.5)
     for x in (rx - 10, rx + 10):
         for y in (-34, 34):
             h = h.cut(cyl_between(P.CLR["M4"] / 2, z1 - 1, z1 + 15, x, y))
-            h = h.cut(cyl_between(4.0, z1 + 10, z1 + 15, x, y))
+            h = h.cut(cyl_between(4.0, seat, z1 + 15, x, y))
     # lightening slot over the dust duct
     h = h.cut(box(rx - 8, rx + 8, -24, 24, z1 - 1, z1 + 5))
     return h
@@ -99,6 +109,12 @@ def screw_bearing_holder(p) -> cq.Workplane:
     z1 = p.base_z[1]
     sx, sy = p.z_screw_xy
     h = box(sx - 18, sx + 18, sy - 14, sy + 14, z1, z1 + 10).union(cyl_between(15, z1, z1 + 12, sx, sy))
+    # v0.2: flats on the boss where the left-hand drum motors pass (|y| >= 14)
+    from .winch import motor_zone_x, motor_zone_z
+    xm0, xm1 = motor_zone_x(p)
+    zz0 = motor_zone_z(p)[0]
+    for s_ in (-1, 1):
+        h = h.cut(box(-xm1, -xm0, sy + s_ * 14.0, sy + s_ * 16.0, zz0, z1 + 13))
     h = h.cut(cyl_between(P.B608["od"] / 2 + P.PRESS / 2, z1 + 12 - P.B608["w"], z1 + 13, sx, sy))
     h = h.cut(cyl_between(5, z1 - 1, z1 + 13, sx, sy))
     for x in (sx - 12, sx + 12):

@@ -19,10 +19,18 @@ What it does (see docs/toolchain.md):
       point (same look-ahead trapezoid model as dynamics.plan), so the load
       part of the shift fades out where the machine stops (corners, plunges,
       actions); extra points are placed in those speed ramps;
-    - the pod yaw (which couples into x/y through K) follows its settled
-      value with a lag (yaw_model 'lag', tau 1.5 s; 'free' / 'held' limits);
+    - the pod yaw (which couples into x/y through K) takes its settled
+      value (yaw_model 'free', default since v0.2: with per-foot friction
+      the yaw settles in milliseconds while the pod slides; 'lag' with
+      tau and 'held' are kept for comparison);
     - the cutting force (and router torque) applies where z < surface_z,
-      blended over the same window;
+      blended over the same window. Its direction depends on the spindle
+      rotation: a clockwise router (Makita RT0701C, seen from above)
+      slotting pushes the pod back and to the LEFT of the feed, about
+      45 deg (opentether.cutting chip-load model). spindle_rotation 'cw'
+      (default) gives cut_angle_deg = -45, 'ccw' +45; cut_angle_deg
+      overrides it. The sign has not been measured yet: verify it on the
+      machine (docs/simulation.md, "What the builder must measure");
     - |delta| is capped at max_deviation (warning if the cap is hit).
 
   K is precomputed on a coarse anchor-frame grid (default 100 mm, using
@@ -44,7 +52,12 @@ from .config import Machine, load_machine
 from .gcode import Move, ParseOptions, Program, parse
 from .statics import commanded_unstretched, planar_stiffness_from_L0
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+
+# Cutting-force direction for slotting, degrees from -feed (CCW positive):
+# opentether.cutting.slot_load gives -44.6 deg at 17k rpm / 2000 mm/min and
+# -48 deg at 10k rpm for a clockwise router; 45 deg is used as the default.
+CUT_ANGLE_SLOT_DEG = 45.0
 
 
 # ------------------------------------------------------------ machine input
@@ -66,9 +79,22 @@ def resolve_machine(spec) -> MachineBundle:
         return MachineBundle(spec, source=spec.source or spec.name)
     p = Path(str(spec))
     if p.suffix.lower() == ".json":
+        import json
+
         from .export import load_machine_json
 
         m, off, sc, ym = load_machine_json(p)
+        # export v1 does not store the foot type (machine_from_json assumes
+        # skids): take pod.foot_type when present, else infer it from the
+        # stored friction (ball transfer units ~0.03, skids ~0.18)
+        try:
+            pod = json.loads(p.read_text()).get("pod", {})
+        except (OSError, ValueError):
+            pod = {}
+        ft = pod.get("foot_type")
+        if ft not in ("ball", "skid"):
+            ft = "ball" if m.friction <= 0.08 else "skid"
+        m.foot_type = ft
         return MachineBundle(m, off, sc, ym, str(p))
     m = load_machine(spec)
     return MachineBundle(m, source=m.source)
@@ -266,7 +292,10 @@ class PostOptions:
     feedforward: bool = True
     mu: float | None = None            # None -> machine friction (skid/ball)
     cut_force: float = 8.0             # N while the bit is below surface_z
-    cut_angle_deg: float = 25.0        # rotation of the cutting force from -feed
+    cut_angle_deg: float | None = None  # rotation of the cutting force from -feed (CCW +);
+                                        # None -> from spindle_rotation
+    spindle_rotation: str = "cw"       # 'cw' (Makita RT0701C, seen from above): force left of
+                                       # the feed (-45 deg); 'ccw': +45 deg. VERIFY ON HARDWARE.
     router_torque: float = 60.0        # N*mm reaction torque while cutting
     surface_z: float = 0.0             # work z of the stock top
     window: float = 1.5                # mm, half-width of the direction blend
@@ -276,15 +305,15 @@ class PostOptions:
     simplify_tol: float = 0.002        # mm, drop resampling points within this
     min_segment: float = 0.005         # mm, skip output points closer than this
     max_deviation: float = 2.0         # mm, cap of |shift|
-    accel: float = 300.0               # mm/s^2, planner model
+    accel: float = 100.0               # mm/s^2, planner model = Klipper max_accel (v0.2 cfg)
     junction_angle_deg: float = 8.0
-    corner_model: str = "plan"         # 'plan' (dynamics.plan) or 'klipper'
-    square_corner_velocity: float = 5.0
-    rapid_feed: float = 50.0           # mm/s for G0 (Klipper G0 uses F)
+    corner_model: str = "klipper"      # 'klipper' (junction deviation) or 'plan' (dynamics.plan)
+    square_corner_velocity: float = 0.5   # Klipper square_corner_velocity (v0.2 cfg)
+    rapid_feed: float = 50.0           # mm/s for G0 (Klipper G0 uses F; max_velocity 50)
     rotation_deg: float = 0.0          # work frame rotation in the anchor frame
     output_frame: str = "work"         # 'work' or 'anchor'
     grid_step: float = 100.0           # mm, compliance grid
-    yaw_model: str = "lag"             # 'lag' | 'free' (yaw condensed out) | 'held'
+    yaw_model: str = "free"            # 'free' (yaw condensed out) | 'lag' | 'held'
     yaw_tau: float = 1.5               # s, yaw settling time constant of the 'lag' model
     chord_tol: float = 0.01            # mm, arc linearisation
     spinup_dwell: float = 2.0          # s, G4 after the spindle turns on (0 = off)
@@ -292,6 +321,18 @@ class PostOptions:
     decimals: int = 3
     header: bool = True
     dwell_units: str = "s"
+
+
+def cut_angle(opt) -> float:
+    """Cutting-force rotation from -feed (deg, CCW positive) for these
+    options: cut_angle_deg if set, else from the spindle rotation (a
+    clockwise spindle pushes the pod to the left of the feed)."""
+    if opt.cut_angle_deg is not None:
+        return float(opt.cut_angle_deg)
+    rot = opt.spindle_rotation.lower()
+    if rot not in ("cw", "ccw"):
+        raise ValueError(f"spindle_rotation must be 'cw' or 'ccw', not {opt.spindle_rotation!r}")
+    return -CUT_ANGLE_SLOT_DEG if rot == "cw" else CUT_ANGLE_SLOT_DEG
 
 
 @dataclass
@@ -487,7 +528,7 @@ def compute_shift(path: _Path, moves, frame: WorkFrame, bundle: MachineBundle,
     N = m.weight
     Da = frame.vec_to_anchor(D)
     ca = cf * fac
-    a = math.radians(opt.cut_angle_deg)
+    a = math.radians(cut_angle(opt))
     c, s_ = math.cos(a), math.sin(a)
     rot_d = np.column_stack([c * Da[:, 0] - s_ * Da[:, 1], s_ * Da[:, 0] + c * Da[:, 1]])
     F = np.zeros((nV, 3))
@@ -673,9 +714,14 @@ def post_process_ex(lines, machine, work_origin_anchor_xy, options: PostOptions 
         ]
         if opt.feedforward:
             header += [
-                f"; feed-forward: on, mu={mu:g}, cut {opt.cut_force:g} N @ {opt.cut_angle_deg:g} deg,"
+                f"; feed-forward: on, mu={mu:g}, cut {opt.cut_force:g} N @ {cut_angle(opt):g} deg"
+                f" ({'spindle ' + opt.spindle_rotation if opt.cut_angle_deg is None else 'set'}),"
                 f" torque {opt.router_torque:g} N*mm, surface z={opt.surface_z:g}, window +-{opt.window:g} mm,"
-                f" v0 {opt.v0:g} mm/s, corner model {opt.corner_model}",
+                f" v0 {opt.v0:g} mm/s, yaw {opt.yaw_model}, planner accel {opt.accel:g} mm/s^2"
+                f" corner model {opt.corner_model}"
+                + (f" scv {opt.square_corner_velocity:g} mm/s" if opt.corner_model == "klipper" else ""),
+                "; cutting-force direction assumes the spindle rotation above (not yet measured on"
+                " hardware; see docs/toolchain.md)",
                 f"; shift: max {stats['shift_max_mm']:.3f} mm, mean {stats['shift_mean_mm']:.3f} mm,"
                 f" capped {stats['shift_capped']} points (cap {opt.max_deviation:g} mm)",
             ]

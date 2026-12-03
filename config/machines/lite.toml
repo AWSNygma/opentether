@@ -31,7 +31,7 @@ damping_ratio = 0.03
 t_min_N = 6.0                    # never let a line go below this
 t_max_N = 80.0                   # 70 % of the line force the motor holds at 1.5 A through 6:1 (115 N)
 t_ref_N = 30.0                   # preferred pretension
-internal_length_mm = 100.0       # drum -> rollers -> fairlead -> exit pulley (CAD v0.1: 99.5)
+internal_length_mm = 100.0       # drum -> rollers -> fairlead -> exit pulley (CAD v0.2: 99.5)
 
 [winch]
 drum_radius_mm = 20.75           # groove root radius 20.0 + half line diameter
@@ -40,7 +40,7 @@ turns = 26.0                     # usable grooved turns (3.39 m)
 dead_turns = 2.0                 # always left on the drum
 fleet_distance_mm = 0.0          # 0 = self-traversing drum (follower in the groove), departure point fixed
 fleet_center_turns = 13.0        # paid-out turns at which the line is square to the fairlead
-gear_ratio = 6.0                 # motor : drum (spur m1.0: steel 12T pinion : printed 72T)
+gear_ratio = 6.0                 # motor : drum (GT2 9 mm belt, 16T : printed 96T)
 full_steps = 200
 microsteps = 16
 motor = "NEMA17 59 Ncm (17HS19-2004S1 class)"

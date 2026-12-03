@@ -1,9 +1,37 @@
-# OpenTether CAD (v0.1)
+# OpenTether CAD (v0.2)
 
 Parametric CadQuery model of the OpenTether pod, its corner posts and tool
 modules. All kinematic geometry is read from `config/machines/<variant>.toml`
 (`opentether_cad/params.py` loads it with `tomllib`; nothing kinematic is
 hard-coded). Hardware dimension tables live in the same file.
+
+## v0.2 results (computed)
+
+* **Self-traversing drum** (fixes M-1, 17° fleet): departure fixed, kinematic
+  `fleet_distance = 0`; drum slides on an 8 mm REX hex shaft, follower advances
+  it one pitch/turn. Follower axial load mu*T = **16 N at 80 N**, 6 N at 30 N
+  (x1.4 ~ 22 N worst). Internal line length (as modelled) ~ **99.5 mm**, now
+  constant. `cad/opentether_cad/winch_calc.py`.
+* **6:1 GT2 belt stage** (replaces the M1 72T spur gear, which did not fit the
+  bay): stock GT2 16T pulley (9 mm belt) on the NEMA17, printed GT2 96T
+  (`winch_pulley96`, pitch dia 61.1) on the REX shaft, closed-loop 9 mm belt
+  **214 mm (107T)** at **43.56 mm** centres. Motor at 219.4 deg (BL convention,
+  39.4 deg below horizontal, outward) on a slotted mount (-2.5 / +1.5 mm along
+  the line of centres). At t_max: Te 54 N, tight span 65 N with 38 N
+  installation tension, motor 0.28 N*m, 4.8 teeth in mesh on the 16T
+  (`winch_calc.py`). Static interference: **zero pairs**, no known-overlap list.
+* **Braced-truss posts** (fixes P-1). `post_fea.py` 3D frame model, worst
+  direction/height, with a 1/2000 mm/N joint allowance:
+
+  | height | x | y | 45 deg |
+  |---|---|---|---|
+  | lower line (stock+60) | 1968 | 1968 | 1968 N/mm |
+  | upper line (stock+140) | 1910 | 1910 | 1910 N/mm |
+
+  Bare frame ~43000 N/mm; isotropic (120 deg tripod). Target >= 500 N/mm met
+  with wide margin. Parts per post: 25 mm steel tube mast (~175 mm) + 6x 2020
+  strut (~1.26 m total) + printed base bracket, apex gusset, 3 strut feet,
+  collars, rings; ~1.4 kg/post.
 
 ## Build
 
@@ -11,7 +39,7 @@ hard-coded). Hardware dimension tables live in the same file.
 cd /path/to/opentether
 .venv/bin/python cad/build.py --variant pro            # full build, checks, renders (~6 min)
 .venv/bin/python cad/build.py --variant lite
-.venv/bin/python cad/build.py --variant pro --fast     # ring grooves / gear blanks, ~1.5 min
+.venv/bin/python cad/build.py --variant pro --fast     # ring grooves / plain pulley rims, ~1.5 min
 .venv/bin/python cad/build.py --variant pro --parts winch_drum_l exit_block_l   # export only these
 .venv/bin/python -m pytest tests/test_cad.py -q        # quick tests (~1 min)
 OT_SLOW=1 .venv/bin/python -m pytest tests/test_cad.py -q   # + full build of both variants
@@ -43,8 +71,8 @@ for Pro and Lite, material, print orientation, hardware per part, mass and bed f
 | module | content |
 |---|---|
 | `params.py` | TOML loading, derived layout, hardware tables (NEMA17, 608, 625, LM8UU, T8 nut, 5 kg bar cell, RT0701C, 25 mm BTU, 12 mm post, 2020) |
-| `common.py` | primitives, involute spur gear, mirror/corner placement, tessellation |
-| `winch.py` | drum, 60T gear, 12T pinion, motor mount, axle spacer, sensor rollers, sensor bracket, load-cell mount, yoke, exit block (fairlead + exit pulley + zero seat), exit pulley, hardware placeholders |
+| `common.py` | primitives, involute spur gear (unused since v0.2), belt loop (convex hull), mirror/corner placement, tessellation |
+| `winch.py` | drum, GT2 96T pulley, 16T pulley + belt placeholders, slotted motor mount, axle spacer, follower, sensor rollers, sensor bracket, load-cell mount, yoke, exit block (fairlead + exit pulley + zero seat), exit pulley, hardware placeholders |
 | `frame.py` | deck frames (lower/upper, L/R), base plate quadrants + butterfly keys + DXF, foot socket, skid puck, ball-transfer adapter |
 | `zaxis.py` | carriage with router clamp (parametric diameter), 52 mm adapter, rod holders, screw holder, Z top plate halves (NEMA17 + end stop), router placeholder |
 | `covers.py` | dust shoe, dust elbow (38 mm port), bay covers (fan grille / dust port), connector panels, drum-bay covers, carry handle |
@@ -52,7 +80,8 @@ for Pro and Lite, material, print orientation, hardware per part, mass and bed f
 | `tools.py` | pen plug + carrier + cap, laser plug + air nozzle, cross-line laser holder |
 | `parts.py` | part registry: builder, qty per variant, material, orientation, hardware, placements |
 | `assembly.py` | instances, line-path geometry (tangent string model), as-modeled measurement, STEP assembly |
-| `checks.py` | (a) bed fit, (b) line clearance, (c) Z travel, static interference, (d) as-modeled + mass |
+| `checks.py` | (a) bed fit, (b) line clearance, (c) Z travel, static interference (must be empty), (d) as-modeled + mass |
+| `winch_calc.py` | GT2 belt load check, follower load, drum axial envelope / sweep (report only) |
 | `render.py` | matplotlib painter's-algorithm renderer |
 
 Corner-module parts are modelled at the TR corner of the lower deck (all
@@ -64,7 +93,7 @@ upper deck is the same hardware shifted by `levels.hi - levels.lo`.
 
 * **Line leaves the drum bottom.** Drum centre = exit height + 20.75 (80.75 /
   160.75). A top departure on the lower deck would put the drum centre at
-  39.25 and the 60T gear (r 31) down to z 8, through the base plate (top at
+  39.25 and the 96T pulley (r 31) down to z 8, through the base plate (top at
   z 20). With bottom departure the run is horizontal at exactly z = 60 / 140
   from the drum to the exit pulley, and the decks stack 80 mm apart.
 * Drum axis along y at x = +-33; fairlead at x = +-118, so departure ->
@@ -73,10 +102,13 @@ upper deck is the same hardware shifted by `levels.hi - levels.lo`.
 * Groove (56 mm = 26 + 2 turns x 2.0) placed so the departure point is at
   y = +-124 (square to the fairlead) at `fleet_center_turns` = 13; dead turns
   and the line anchor at the inner end.
-* 60T gear bolted (4 x M3 + 2 pins) to the inner drum flange; motor axis
-  36 mm from the drum axis, 30 deg below horizontal and outward (clears the
-  load cells of the deck above and the Z carriage); slots +-1 mm along the
-  line of centres for backlash.
+* 96T pulley fixed to the REX shaft at the inner end (hex bore + M3 set
+  screw), belt plane y 75.75..84.75. Motor axis 43.56 mm from the drum axis,
+  39.4 deg below horizontal and outward, so the tight (upper) span leaves the
+  96T at 14.8 deg and passes 2.3 mm under the load-cell yoke. The mount plate
+  reaches down to z0 - 28 under the motor; the bottom rail, Z rod-holder wings,
+  T8 screw-holder boss and dust elbow are relieved for the motor body over the
+  whole slot travel.
 * Three-roller sensor: fixed rollers under the line (x = 54, 90), centre
   roller over it (x = 72) on the 5 kg bar cell, 10.0 deg each side
   (2 T sin 10 = 0.35 T on the cell). Cell along y, fixed end hung from the
@@ -103,9 +135,12 @@ upper deck is the same hardware shifted by `levels.hi - levels.lo`.
 1. Press heat-set inserts (M3 4.2, M4 5.6) in all parts before assembly.
 2. Base plate: lay the four quadrants upside down, fit the butterfly keys
    from the top, bolt. Fit foot sockets + skid pucks (or BTU adapters).
-3. Winch module on the bench: drum with 2 x 608 on the M8 axle, gear bolted,
-   axle spacer, motor + pinion on the motor mount; tie the line through the
-   anchor cross-hole, knot in the pocket, M3 set screw. Wind 2 dead turns.
+3. Winch module on the bench: REX shaft through the mount 608, 96T pulley on
+   the shaft with the belt hung on it (closed loop: it must go on before the
+   shaft enters the outer 608), drum, outer 608; motor + 16T pulley on the
+   slotted mount, belt over the 16T, slide the motor out to tension (see
+   `docs/assembly.md`). Tie the line through the anchor cross-hole, knot in the
+   pocket, M3 set screw. Wind 2 dead turns.
 4. Lower deck frames on the base plate (M4 tie rods from below, nuts in the
    hex pockets). Mount motor mounts, sensor bracket, load-cell mount, cell,
    yoke and rollers, exit blocks. Feed the line under roller 1, over the
@@ -133,9 +168,9 @@ Qty Pro / Lite. Full details (mass, bbox, bed fit) in `parts.md`.
 | deck_frame_lower_l / _r | 2 / 2 | 2 / 2 | PETG/ASA | outer wall down | M4 inserts, tie rods |
 | deck_frame_upper_l / _r | 2 / 2 | 2 / 2 | PETG/ASA | outer wall down | (Lite: structural spacer) |
 | winch_drum_l / _r | 4 / 4 | 2 / 2 | PETG | axis vertical | 2 x 608, M3 set screw |
-| winch_gear60 | 8 | 4 | PETG/PA | flat | 4 x M3x25 |
-| winch_pinion12 | 8 | 4 | PA/PETG (steel upgrade) | hub down | M3 set screw + nut |
-| winch_motor_mount_l / _r | 4 / 4 | 2 / 2 | PETG | flat | NEMA17, 4 x M3, 6 x M4 |
+| winch_pulley96 | 8 | 4 | PETG/PA | flange down | GT2 96T, 7 mm hex bore, M3 insert + set screw |
+| winch_motor_mount_l / _r | 4 / 4 | 2 / 2 | PETG | flat | NEMA17 + GT2 16T pulley, 4 x M3 (slot), 5 x M4 |
+| winch_follower | 8 | 4 | PTFE/PETG | upright | 2 x M3 |
 | winch_axle_spacer | 8 | 4 | PETG | upright | M8x110 axle |
 | sensor_roller_fixed | 16 | 8 | PETG | upright | 2 x 625, M5x70 |
 | sensor_roller_centre | 8 | 4 | PETG | upright | 2 x 625, M5x65 |
@@ -165,16 +200,31 @@ Qty Pro / Lite. Full details (mass, bbox, bed fit) in `parts.md`.
 | laser_plug, laser_air_nozzle | 1, 1 | 1, 1 | PETG | | 10 W diode, 6 mm hose |
 | crossline_holder | 1 | 1 | PETG | tab down | 12 mm cross-line laser |
 
-## Known limitations (v0.1)
+## Known limitations (v0.2)
 
-* Pod envelope is 280 (x) by 328 (y): the 56 mm groove centred on the
-  y = +-124 run puts the outer drum walls at |y| = 160 (see `DESIGN_NOTES.md`).
-* The corner-side fairlead roller is an MR63 pair, not a 625: a 625 at the
-  fairlead x would overlap the exit pulley flange.
-* Exit pulley flanges (r 10) protrude 2 mm past the 280 footprint; the exit
-  block plates reach x = 145.
-* STL files are exported in the assembly pose; rotate to the listed print
-  orientation in the slicer.
-* Lite builds the upper deck frames as plain spacers so the Z axis and covers
-  are shared with the Pro.
-* Fasteners, electronics and wiring masses are estimates (see `as_modeled_*.json`).
+* **Drum traverse stroke does not fit (open item).** With the departure pinned
+  at y = 124 the drum body sweeps y 66..180 over the 56 mm stroke
+  (`winch_calc.drum_envelope`): at full wind the inner flange would run 25.5 mm
+  into the 96T pulley hub (ends at y 91.5), at full payout the outer flange
+  23 mm past the outer 608 (y 157). The CAD and the interference check model
+  the drum at mid-travel only. Needs fewer usable turns / a shorter drum, a
+  different departure y, or a deeper pod.
+* **Belt teeth in mesh.** The yoke/load-cell column next to the drum pulley
+  and the base plate, Z rod holder and dust duct around the motor limit the
+  centre distance to ~43.6 mm, so the 16T has 108 deg wrap (4.8 teeth, Gates
+  factor ~0.76). Tight span 65 N at t_max is 0.54-0.65 of the quoted
+  glass-fibre 9 mm ratings but 1.66x the generic 39 N rating: use a glass-fibre
+  belt and check for tooth jumping at t_max on the first build.
+* Pod envelope is 280 (x) x 328 (y); the drum-bay bosses reach |y| ~ 166.
+* Exit pulley flanges (r 10) protrude ~2 mm past the 280 footprint at corners.
+* STL files are exported in the assembly pose; rotate to the print orientation.
+* Lite builds the upper deck frames as plain spacers.
+* Fasteners, electronics and wiring masses are estimates (`as_modeled_*.json`).
+* The 96T groove is an approximation of the GT2 profile (r 0.6 cuts, depth
+  0.76). A pulley generator profile can be substituted for the print.
+
+## Recommended TOML change
+
+`config/machines/*.toml [winch] gear_ratio = 6.0` is kept and realised by the
+16T : 96T belt. Only the comment on that line is stale ("spur m1.0: steel 12T
+pinion : printed 72T"); it should read "GT2 belt 16T : 96T, 9 mm, 214 mm loop".

@@ -6,8 +6,11 @@
 //
 // Per call: pose (x, y from the move, psi from the yaw map) -> state of
 // EVERY line -> tension distribution (improved closed form, Pott 2009)
-// -> unstretched length -> payout q = (L0 - c) / s -> drum angle (Newton
-// inverse of the drum model) -> stepper position = theta * drum_radius.
+// -> [compliant posts: anchors deflected by the line pulls, line states
+// and distribution recomputed, 4 fixed-point passes, exactly as
+// statics.commanded_unstretched] -> unstretched length -> payout
+// q = (L0 - c) / s -> drum angle (Newton inverse of the drum model) ->
+// stepper position = theta * drum_radius.
 // The math is the contract in docs/kinematics.md; the golden test
 // (tests/test_klipper_kinematics.py) checks it against src/opentether to
 // 1e-6 mm.
@@ -41,7 +44,9 @@
 
 // Layout of opentether_eval() output (doubles)
 #define OT_EVAL_HDR 8
-#define OT_EVAL_PER_LINE 16
+#define OT_EVAL_PER_LINE 18
+#define OT_COMPLIANCE_ITERS 4   // = statics.commanded_unstretched
+#define OT_DEFLECT_TOL 1e-12    // mm, anchor change that ends the passes
 
 struct ot_line {
     double ex, ey, ez;          // exit pulley centre (pod frame), z above feet
@@ -49,6 +54,7 @@ struct ot_line {
     double arrival;             // rad, pod frame
     double ax, ay, az;          // anchor point (anchor frame, absolute z)
     double offset, scale;       // c_i, s_i
+    int post;                   // post index (lines on one post share it)
 };
 
 struct ot_result {
@@ -61,6 +67,7 @@ struct ot_result {
     double u[OT_MAX_LINES][3], lever[OT_MAX_LINES][3];
     double T[OT_MAX_LINES], L0[OT_MAX_LINES], q[OT_MAX_LINES];
     double theta[OT_MAX_LINES], pos[OT_MAX_LINES];
+    double defl[OT_MAX_LINES][2];   // anchor deflection used (xy, mm)
 };
 
 struct ot_cache {
@@ -79,6 +86,9 @@ struct opentether_shared {
     double exit_radius, wrap_min, wrap_max, stock_z;
     double w_target[OT_MAX_ROWS];
     struct ot_line line[OT_MAX_LINES];
+    // post compliance: xy deflection = (sum of -T u_xy on the post) / k
+    double anchor_k;            // N/mm per post, 0 = rigid
+    int n_posts;
     // winch
     double drum_radius, groove_pitch, fleet_distance, fleet_center_turns;
     double k_drum;              // drum_radius * helix factor
@@ -93,6 +103,7 @@ struct opentether_shared {
     pthread_mutex_t lock;
     struct ot_cache cache;
     long n_calls, n_hits, n_geom_err, n_wrap_warn, n_infeasible;
+    double last_geom_err[2], last_infeasible[2];   // diagnostics (racy)
 };
 
 struct opentether_stepper {
@@ -341,27 +352,25 @@ pinv_apply(const double W[OT_MAX_ROWS][OT_MAX_LINES], int m, const int *cols
  * Line model and tension distribution
  ****************************************************************/
 
-// Fills r for pose (x, y, psi).  Returns 0 if the geometry is valid.
+// Line geometry for pose (x, y, psi) with anchor i at (ax[i], ay[i],
+// line.az) (kinematics.line_state).  Fills length, free span, wrap, unit
+// vector and lever arm.  Returns 0 if every line has d > r.
 static int
-ot_compute(const struct opentether_shared *s, double x, double y, double psi
-           , struct ot_result *r)
+ot_geometry(const struct opentether_shared *s, double x, double y
+            , double psi, const double *ax, const double *ay
+            , struct ot_result *r)
 {
-    int n = s->n_lines, m = s->n_rows, i, j, it;
+    int n = s->n_lines, i;
     double cp = cos(psi), sp = sin(psi), rad = s->exit_radius;
     double zb = s->stock_z;
-    r->x = x;
-    r->y = y;
-    r->psi = psi;
     r->geom_ok = 1;
     r->wrap_ok = 1;
-    r->feasible = 0;
-    r->residual = NAN;
     for (i = 0; i < n; i++) {
         const struct ot_line *ln = &s->line[i];
         double cx = x + cp * ln->ex - sp * ln->ey;
         double cy = y + sp * ln->ex + cp * ln->ey;
         double cz = zb + ln->ez;
-        double vx = ln->ax - cx, vy = ln->ay - cy;
+        double vx = ax[i] - cx, vy = ay[i] - cy;
         double d = hypot(vx, vy);
         if (!(d > rad * 1.0001)) {
             r->geom_ok = 0;
@@ -374,8 +383,8 @@ ot_compute(const struct opentether_shared *s, double x, double y, double psi
         double px = cx + rad * cos(alpha), py = cy + rad * sin(alpha);
         double dz = ln->az - cz;
         double fr = sqrt(txy * txy + dz * dz);
-        r->u[i][0] = (ln->ax - px) / fr;
-        r->u[i][1] = (ln->ay - py) / fr;
+        r->u[i][0] = (ax[i] - px) / fr;
+        r->u[i][1] = (ay[i] - py) / fr;
         r->u[i][2] = (ln->az - cz) / fr;
         r->lever[i][0] = px - x;
         r->lever[i][1] = py - y;
@@ -386,7 +395,17 @@ ot_compute(const struct opentether_shared *s, double x, double y, double psi
         if (!(phi >= s->wrap_min && phi <= s->wrap_max))
             r->wrap_ok = 0;
     }
+    return 0;
+}
 
+// Tension distribution for the line states in r (statics.
+// tension_distribution): improved closed form with clamp-worst-and-repeat.
+// t_ref <= 0 uses the configured preferred tension.
+static void
+ot_distribution(const struct opentether_shared *s, double t_ref
+                , struct ot_result *r)
+{
+    int n = s->n_lines, m = s->n_rows, i, j, it;
     // Structure matrix rows (moment rows scaled by 1e-2)
     double W[OT_MAX_ROWS][OT_MAX_LINES], w[OT_MAX_ROWS];
     for (j = 0; j < m; j++) {
@@ -407,9 +426,9 @@ ot_compute(const struct opentether_shared *s, double x, double y, double psi
             W[j][i] = v * sc;
         }
     }
-
-    // Improved closed form with clamp-worst-and-repeat
-    double *T = r->T, t_ref = s->t_ref, t_min = s->t_min, t_max = s->t_max;
+    double *T = r->T, t_min = s->t_min, t_max = s->t_max;
+    if (!(t_ref > 0.))
+        t_ref = s->t_ref;
     int fixed[OT_MAX_LINES];
     for (i = 0; i < n; i++) {
         T[i] = t_ref;
@@ -468,12 +487,107 @@ ot_compute(const struct opentether_shared *s, double x, double y, double psi
             inb = 0;
     r->residual = sqrt(res2);
     r->feasible = r->residual < 1e-6 && inb;
+}
 
+// Post compliance (statics.deflected_anchors): every post moves in xy by
+// (sum over its lines of -T_i u_i,xy) / k.  Anchors from the nominal ones.
+static void
+ot_deflect(const struct opentether_shared *s, const struct ot_result *r
+           , const double *T, double *ax, double *ay, double defl[][2])
+{
+    int n = s->n_lines, i;
+    double fx[OT_MAX_LINES], fy[OT_MAX_LINES];
+    for (i = 0; i < s->n_posts; i++)
+        fx[i] = fy[i] = 0.;
+    for (i = 0; i < n; i++) {
+        int p = s->line[i].post;
+        fx[p] -= T[i] * r->u[i][0];
+        fy[p] -= T[i] * r->u[i][1];
+    }
+    for (i = 0; i < n; i++) {
+        int p = s->line[i].post;
+        defl[i][0] = fx[p] / s->anchor_k;
+        defl[i][1] = fy[p] / s->anchor_k;
+        ax[i] = s->line[i].ax + defl[i][0];
+        ay[i] = s->line[i].ay + defl[i][1];
+    }
+}
+
+// Fills r for pose (x, y, psi).  T_given (n values or NULL): use these
+// tensions instead of the planned distribution (forward kinematics with
+// measured tensions); t_ref <= 0: configured preferred tension.  Mirrors
+// statics.commanded_unstretched: distribution at the nominal anchors, then
+// OT_COMPLIANCE_ITERS passes of "deflect the posts by the current pulls,
+// recompute the line states (and the distribution)".  Returns 0 if the
+// geometry is valid.
+static int
+ot_compute_ex(const struct opentether_shared *s, double x, double y
+              , double psi, const double *T_given, double t_ref
+              , struct ot_result *r)
+{
+    int n = s->n_lines, i, it;
+    double ax[OT_MAX_LINES], ay[OT_MAX_LINES];
+    r->x = x;
+    r->y = y;
+    r->psi = psi;
+    r->feasible = 0;
+    r->residual = NAN;
+    for (i = 0; i < n; i++) {
+        ax[i] = s->line[i].ax;
+        ay[i] = s->line[i].ay;
+        r->defl[i][0] = r->defl[i][1] = 0.;
+    }
+    if (ot_geometry(s, x, y, psi, ax, ay, r))
+        return -1;
+    if (T_given) {
+        for (i = 0; i < n; i++)
+            r->T[i] = T_given[i];
+    } else {
+        ot_distribution(s, t_ref, r);
+    }
+    if (s->anchor_k > 0.) {
+        for (it = 0; it < OT_COMPLIANCE_ITERS; it++) {
+            double nx[OT_MAX_LINES], ny[OT_MAX_LINES], nd[OT_MAX_LINES][2];
+            ot_deflect(s, r, r->T, nx, ny, nd);
+            // A pass whose anchors equal the previous ones (to ~2 ulp)
+            // recomputes identical line states, so the remaining passes
+            // cannot change the result: stop.  In practice the posts lean
+            // along the line, which leaves the line directions unchanged,
+            // and pass 2 already lands here (about 2.5x cheaper than four
+            // full passes, same result to 1e-12 mm).
+            double change = 0.;
+            for (i = 0; i < n; i++) {
+                double dx = fabs(nx[i] - ax[i]), dy = fabs(ny[i] - ay[i]);
+                if (dx > change) change = dx;
+                if (dy > change) change = dy;
+                ax[i] = nx[i];
+                ay[i] = ny[i];
+                r->defl[i][0] = nd[i][0];
+                r->defl[i][1] = nd[i][1];
+            }
+            if (it > 0 && change <= OT_DEFLECT_TOL)
+                break;
+            if (ot_geometry(s, x, y, psi, ax, ay, r))
+                return -1;
+            if (!T_given)
+                ot_distribution(s, t_ref, r);
+        }
+    }
+    if (T_given) {
+        int inb = 1;
+        for (i = 0; i < n; i++)
+            if (!(r->T[i] >= s->t_min - 1e-6 && r->T[i] <= s->t_max + 1e-6))
+                inb = 0;
+        r->feasible = inb;
+    }
     // Elastic line -> payout -> drum angle -> stepper position
     for (i = 0; i < n; i++) {
         const struct ot_line *ln = &s->line[i];
-        double L0 = (s->internal_length + r->length[i]) / (1. + T[i] / s->EA);
-        double q = (L0 - ln->offset) / ln->scale;
+        double c, sc;
+        __atomic_load(&ln->offset, &c, __ATOMIC_RELAXED);
+        sc = ln->scale;
+        double L0 = (s->internal_length + r->length[i]) / (1. + r->T[i] / s->EA);
+        double q = (L0 - c) / sc;
         double th = drum_angle(s, q);
         r->L0[i] = L0;
         r->q[i] = q;
@@ -481,6 +595,13 @@ ot_compute(const struct opentether_shared *s, double x, double y, double psi
         r->pos[i] = th * s->drum_radius;
     }
     return 0;
+}
+
+static inline int
+ot_compute(const struct opentether_shared *s, double x, double y, double psi
+           , struct ot_result *r)
+{
+    return ot_compute_ex(s, x, y, psi, NULL, 0., r);
 }
 
 /****************************************************************
@@ -520,8 +641,11 @@ opentether_stepper_calc_position(struct stepper_kinematics *sk, struct move *m
             pos = r.pos[os->idx];
             if (!r.wrap_ok)
                 OT_INC(s->n_wrap_warn);
-            if (!r.feasible)
+            if (!r.feasible) {
                 OT_INC(s->n_infeasible);
+                s->last_infeasible[0] = c.x;
+                s->last_infeasible[1] = c.y;
+            }
         }
         if (pthread_mutex_trylock(&s->lock) == 0) {
             struct ot_cache *ca = &s->cache;
@@ -540,6 +664,8 @@ opentether_stepper_calc_position(struct stepper_kinematics *sk, struct move *m
     }
     if (!ok) {
         OT_INC(s->n_geom_err);
+        s->last_geom_err[0] = c.x;
+        s->last_geom_err[1] = c.y;
         return os->have_valid ? os->last_valid : sk->commanded_pos;
     }
     os->last_valid = pos;
@@ -648,6 +774,44 @@ opentether_set_line(struct opentether_shared *s, int i, double ex, double ey
     return 0;
 }
 
+// Post compliance.  post[i] = post index of line i (lines hooked to the
+// same post share it, 0 <= post < n), stiffness = N/mm per post in xy
+// (machine JSON "anchor_stiffness"); stiffness <= 0 or not finite = rigid.
+int __visible
+opentether_set_posts(struct opentether_shared *s, int n, int *post
+                     , double stiffness)
+{
+    int i, np = 0;
+    if (n != s->n_lines)
+        return -1;
+    for (i = 0; i < n; i++) {
+        if (post[i] < 0 || post[i] >= n)
+            return -1;
+        if (post[i] + 1 > np)
+            np = post[i] + 1;
+    }
+    for (i = 0; i < n; i++)
+        s->line[i].post = post[i];
+    s->n_posts = np;
+    s->anchor_k = (stiffness > 0. && isfinite(stiffness)) ? stiffness : 0.;
+    bump_generation(s);
+    return 0;
+}
+
+// Change one line offset c_i.  Unlike the other setters this may be called
+// while steps are being generated (continuous trim): the value is stored
+// atomically, so a concurrent evaluation sees either the old or the new
+// offset.  The caller keeps each change to about one microstep.
+int __visible
+opentether_set_offset(struct opentether_shared *s, int i, double offset)
+{
+    if (i < 0 || i >= s->n_lines || !isfinite(offset))
+        return -1;
+    __atomic_store(&s->line[i].offset, &offset, __ATOMIC_RELAXED);
+    bump_generation(s);
+    return 0;
+}
+
 // Yaw map psi[j*nx + i] (rad) on a regular grid.  nx = 0 disables it.
 int __visible
 opentether_set_yaw_map(struct opentether_shared *s, int nx, int ny, double x0
@@ -709,12 +873,20 @@ opentether_eval_size(int n_lines)
 }
 
 // Evaluate all lines at (x, y, psi) (psi from the yaw map if use_map).
+// T (n values or NULL): tensions to use instead of the planned
+// distribution (stretch and post deflection, e.g. measured tensions);
+// t_ref > 0 plans the distribution around that preferred tension instead
+// of the configured one.  Pure: the shared configuration is not changed.
 // out: [x, y, psi, geom_ok, feasible, wrap_ok, residual, 0] then per line
 // [length, free, wrap, T, L0, q, theta, pos, ux, uy, uz,
-//  dl/dx, dl/dy, dl/dpsi, lever_x, lever_y].  Returns 0 if valid.
+//  dl/dx, dl/dy, dl/dpsi, lever_x, lever_y, anchor_dx, anchor_dy].
+// The Jacobian treats the anchors as fixed (the post deflection changes
+// with the pose by ~T/(k l) relative, far below anything that matters for
+// Gauss-Newton).  Returns 0 if valid.
 int __visible
-opentether_eval(struct opentether_shared *s, double x, double y, double psi
-                , int use_map, double *out, int out_len)
+opentether_eval_ex(struct opentether_shared *s, double x, double y
+                   , double psi, int use_map, double *T, double t_ref
+                   , double *out, int out_len)
 {
     int n = s->n_lines, i;
     if (out_len < opentether_eval_size(n) || !s->configured)
@@ -723,7 +895,7 @@ opentether_eval(struct opentether_shared *s, double x, double y, double psi
     if (use_map)
         psi = yaw_lookup(s, x, y);
     memset(&r, 0, sizeof(r));
-    int ret = ot_compute(s, x, y, psi, &r);
+    int ret = ot_compute_ex(s, x, y, psi, T, t_ref, &r);
     for (i = 0; i < out_len; i++)
         out[i] = NAN;
     out[0] = x;
@@ -755,8 +927,17 @@ opentether_eval(struct opentether_shared *s, double x, double y, double psi
         o[13] = -(l[0] * u[1] - l[1] * u[0]);
         o[14] = l[0];
         o[15] = l[1];
+        o[16] = r.defl[i][0];
+        o[17] = r.defl[i][1];
     }
     return 0;
+}
+
+int __visible
+opentether_eval(struct opentether_shared *s, double x, double y, double psi
+                , int use_map, double *out, int out_len)
+{
+    return opentether_eval_ex(s, x, y, psi, use_map, NULL, 0., out, out_len);
 }
 
 double __visible
@@ -790,6 +971,17 @@ opentether_get_stats(struct opentether_shared *s, long *out)
     out[5] = s->generation;
 }
 
+// Pose (x, y) of the most recent invalid-geometry and infeasible
+// evaluations: out = [geom_x, geom_y, infeasible_x, infeasible_y]
+void __visible
+opentether_get_last_errors(struct opentether_shared *s, double *out)
+{
+    out[0] = s->last_geom_err[0];
+    out[1] = s->last_geom_err[1];
+    out[2] = s->last_infeasible[0];
+    out[3] = s->last_infeasible[1];
+}
+
 void __visible
 opentether_reset_stats(struct opentether_shared *s)
 {
@@ -818,15 +1010,24 @@ CFFI_DEFS_BEGIN
     int opentether_set_yaw_map(struct opentether_shared *s, int nx, int ny
         , double x0, double y0, double dx, double dy, double *psi);
     int opentether_set_wrench(struct opentether_shared *s, double *w, int n);
+    int opentether_set_posts(struct opentether_shared *s, int n, int *post
+        , double stiffness);
+    int opentether_set_offset(struct opentether_shared *s, int i
+        , double offset);
     struct stepper_kinematics *opentether_stepper_alloc(
         struct opentether_shared *s, int line_index);
     int opentether_eval_size(int n_lines);
     int opentether_eval(struct opentether_shared *s, double x, double y
         , double psi, int use_map, double *out, int out_len);
+    int opentether_eval_ex(struct opentether_shared *s, double x, double y
+        , double psi, int use_map, double *T, double t_ref, double *out
+        , int out_len);
     double opentether_yaw(struct opentether_shared *s, double x, double y);
     double opentether_drum_payout(struct opentether_shared *s, double theta);
     double opentether_drum_angle(struct opentether_shared *s, double payout);
     void opentether_get_stats(struct opentether_shared *s, long *out);
+    void opentether_get_last_errors(struct opentether_shared *s
+        , double *out);
     void opentether_reset_stats(struct opentether_shared *s);
 CFFI_DEFS_END
 */

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -43,7 +44,11 @@ class GCodeError(ValueError):
         super().__init__(msg)
 
 
-@dataclass(slots=True)
+# slots (memory, speed) need Python >= 3.10; the Klipper host image has 3.9
+_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
+
+
+@dataclass(**_SLOTS)
 class Move:
     """One straight motion primitive (arcs are split into several)."""
     start: np.ndarray        # (3,) mm, work frame
@@ -71,7 +76,7 @@ class Move:
         return float(np.linalg.norm(self.end - self.start))
 
 
-@dataclass(slots=True)
+@dataclass(**_SLOTS)
 class Action:
     """Non-motion command in program order.
 

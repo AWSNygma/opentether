@@ -30,6 +30,7 @@ class CalData:
     q: np.ndarray                # K x N payouts
     T: np.ndarray                # K x N tensions
     tape: dict = field(default_factory=dict)  # {("bl","br"): mm, ...}
+    pose_group: np.ndarray | None = None      # K ints: samples taken without moving share a pose
 
 
 @dataclass
@@ -46,6 +47,9 @@ class CalOptions:
                                  # needs data at two or more pretension levels
     sigma_EA: float = 0.3        # prior on ln(factor)
     fit_post: bool = False       # global post compliance (all posts alike)
+    sigma_tie: float = 0.1       # mm: samples at one commanded pose (e.g. two
+                                 # pretension levels) are tied to within this
+    sigma_tie_psi: float = 0.002 # rad
     sigma_post: float = 10.0     # prior, in um/N (10 um/N = 100 N/mm)
 
 
@@ -79,7 +83,7 @@ def _unpack(m, x, K, opt):
     k += 1 if opt.fit_EA else 0
     cp = x[k] if opt.fit_post else 0.0
     k += 1 if opt.fit_post else 0
-    poses = x[k:].reshape(K, 3)
+    poses = x[k:].reshape(-1, 3)
     return a, c, s, poses, e, cp
 
 
@@ -120,7 +124,17 @@ def calibrate(m: Machine, data: CalData, opt: CalOptions = CalOptions(),
         x += [0.0]          # ln(EA factor)
     if opt.fit_post:
         x += [0.0]
-    pg = data.poses_guess.copy()
+    if data.pose_group is None:
+        # samples recorded at the same commanded pose (e.g. two pretension
+        # levels without moving) share one pose unknown
+        _, grp = np.unique(np.round(np.asarray(data.poses_guess, float), 6), axis=0, return_inverse=True)
+    else:
+        grp = np.unique(np.asarray(data.pose_group), return_inverse=True)[1]
+    grp = np.asarray(grp).ravel()
+    G = int(grp.max()) + 1
+    # one pose unknown per sample; samples of a group get soft tie residuals
+    ties = [(a, b) for a in range(K) for b in range(a + 1, K) if grp[a] == grp[b]]
+    pg = np.asarray(data.poses_guess, float).copy()
     pg[:, :2] -= a0["bl"]
     x += list(pg.ravel())
     x = np.array(x, float)
@@ -133,7 +147,7 @@ def calibrate(m: Machine, data: CalData, opt: CalOptions = CalOptions(),
         a, c, s, poses, e, cp = _unpack(m, x, K, opt)
         cc = c if opt.fit_offsets else fixed_c
         anchors = _anchor_list(m, a)
-        nr = K * n + len(pairs) + K + (n if opt.fit_scales else 0) + _n_glob(opt)
+        nr = K * n + len(pairs) + K + 3 * len(ties) + (n if opt.fit_scales else 0) + _n_glob(opt)
         r = np.zeros(nr)
         J = np.zeros((nr, len(x))) if want_jac else None
         off_c = 5
@@ -143,7 +157,8 @@ def calibrate(m: Machine, data: CalData, opt: CalOptions = CalOptions(),
         EA = m.EA * e
         row = 0
         for k in range(K):
-            st = line_states(m, poses[k], anchors)
+            gk = k
+            st = line_states(m, poses[gk], anchors)
             if opt.fit_post and cp != 0.0:
                 # posts lean toward the pod by compliance * (measured line pulls)
                 F = {}
@@ -151,15 +166,15 @@ def calibrate(m: Machine, data: CalData, opt: CalOptions = CalOptions(),
                     F[t.corner] = F.get(t.corner, np.zeros(2)) - Ti * sti.u[:2]
                 Ak = [np.array([A[0] + cp * 1e-3 * F[t.corner][0], A[1] + cp * 1e-3 * F[t.corner][1], A[2]])
                       for t, A in zip(m.tethers, anchors)]
-                st = line_states(m, poses[k], Ak)
-            W = structure_matrix(m, poses[k], st)
+                st = line_states(m, poses[gk], Ak)
+            W = structure_matrix(m, poses[gk], st)
             for i, t in enumerate(m.tethers):
                 f = 1.0 / (1.0 + data.T[k, i] / EA)
                 model = (m.internal_length + st[i].length) * f - cc[i]
                 r[row] = (model - s[i] * data.q[k, i]) / opt.sigma_q
                 if want_jac:
                     g = 1.0 / opt.sigma_q
-                    J[row, off_p + 3 * k: off_p + 3 * k + 3] = -W[PLANAR, i] * f * g
+                    J[row, off_p + 3 * gk: off_p + 3 * gk + 3] = -W[PLANAR, i] * f * g
                     du = st[i].u[:2] * f * g          # d l / d anchor_xy
                     for p, (corner, comp) in enumerate(ANCHOR_PARAMS):
                         if corner == t.corner:
@@ -181,11 +196,18 @@ def calibrate(m: Machine, data: CalData, opt: CalOptions = CalOptions(),
                     if corner == c1:
                         J[row, p] -= u[comp]
             row += 1
-        for k in range(K):
-            r[row] = poses[k, 2] / opt.sigma_psi
+        for gk in range(K):
+            r[row] = poses[gk, 2] / opt.sigma_psi
             if want_jac:
-                J[row, off_p + 3 * k + 2] = 1.0 / opt.sigma_psi
+                J[row, off_p + 3 * gk + 2] = 1.0 / opt.sigma_psi
             row += 1
+        for a_, b_ in ties:
+            for j, sg in ((0, opt.sigma_tie), (1, opt.sigma_tie), (2, opt.sigma_tie_psi)):
+                r[row] = (poses[a_, j] - poses[b_, j]) / sg
+                if want_jac:
+                    J[row, off_p + 3 * a_ + j] = 1.0 / sg
+                    J[row, off_p + 3 * b_ + j] = -1.0 / sg
+                row += 1
         if opt.fit_scales:
             for i in range(n):
                 r[row] = (s[i] - 1.0) / opt.sigma_scale

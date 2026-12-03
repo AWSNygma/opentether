@@ -6,6 +6,7 @@ lines. Uses cad/build/assembly_<variant>.step (run cad/build.py first).
 Writes docs/images/scene_<variant>_wide.png and scene_<variant>_closeup.png.
 """
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -89,12 +90,18 @@ def scene(variant, pose_xy):
           [box(so[0], so[1], 0, so[0] + ss[0], so[1] + ss[1], t, WOOD)]]
     posts = []
     corners = {"bl": so, "br": so + [ss[0], 0], "tr": so + ss, "tl": so + [0, ss[1]]}
+    foot_r = 170.0
+    mast_top = 175.0
     for c, a in m.anchors_xy.items():
-        sc = corners[c]
-        posts.append(bar((sc[0], sc[1], -38), (a[0], a[1], -38), 20, ALU))
-        posts.append(cyl(a[0], a[1], -38, 260, 6, STEEL))
+        # 25 mm steel tube mast at the anchor
+        posts.append(cyl(a[0], a[1], 0, mast_top, 12.5, STEEL))
+        # three 2020 struts splaying down to feet on the table at 120 deg
+        for k in range(3):
+            ang = math.radians(90 + 120 * k)
+            fx, fy = a[0] + foot_r * math.cos(ang), a[1] + foot_r * math.sin(ang)
+            posts.append(bar((fx, fy, 0), (a[0], a[1], mast_top), 20, ALU))
         for lvl in m.anchor_height_above_stock.values():
-            posts.append(cyl(a[0], a[1], t + lvl - 8, 16, 11, POST))
+            posts.append(cyl(a[0], a[1], t + lvl - 8, 16, 14, POST))
     pose = (pose_xy[0], pose_xy[1], 0.0)
     lines = []
     for s in K.line_states(m, pose):

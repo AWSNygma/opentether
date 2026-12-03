@@ -204,3 +204,39 @@ def solid_of(w) -> cq.Shape:
 def bbox_dims(w):
     bb = solid_of(w).BoundingBox()
     return (bb.xlen, bb.ylen, bb.zlen)
+
+
+# ------------------------------------------------------------------ belts
+def convex_hull_2d(pts):
+    """Monotone-chain convex hull of 2D points -> CCW list."""
+    pts = sorted(set((round(float(a), 6), round(float(b), 6)) for a, b in pts))
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lo, up = [], []
+    for q in pts:
+        while len(lo) >= 2 and cross(lo[-2], lo[-1], q) <= 0:
+            lo.pop()
+        lo.append(q)
+    for q in reversed(pts):
+        while len(up) >= 2 and cross(up[-2], up[-1], q) <= 0:
+            up.pop()
+        up.append(q)
+    return lo[:-1] + up[:-1]
+
+
+def belt_loop_y(circles, back, inner, y0, y1, n=144) -> cq.Workplane:
+    """Open-belt loop around pulleys whose axes are parallel to y.
+    circles: [(x, z, pitch_r), ...] (convex arrangement). The belt solid spans
+    pitch_r - inner .. pitch_r + back radially and y0..y1 axially."""
+    def hull(dr):
+        a = np.linspace(0.0, 2 * math.pi, n, endpoint=False)
+        pts = []
+        for cx, cz, r in circles:
+            pts += list(zip(cx + (r + dr) * np.cos(a), cz + (r + dr) * np.sin(a)))
+        return convex_hull_2d(pts)
+
+    def prism(poly, ya, yb):
+        # XZ workplane: local (x, y) = global (x, z), normal -y
+        return cq.Workplane("XZ").polyline(poly).close().extrude(-(yb - ya)).translate((0, ya, 0))
+    return prism(hull(back), y0, y1).cut(prism(hull(-inner), y0 - 1, y1 + 1))

@@ -14,7 +14,9 @@ from dataclasses import dataclass
 import numpy as np
 
 from .config import Machine
-from .workspace import tension_margin
+
+# workspace (scipy LP) is imported inside build_yaw_map: loading and
+# evaluating a yaw map must work on the numpy-only Klipper host.
 
 
 @dataclass
@@ -66,7 +68,10 @@ def _grid(m: Machine, step):
 def build_yaw_map(m: Machine, step=100.0, tau_req=6.0, limit_deg=12.0, res_deg=0.25,
                   smooth=1.0):
     """Smallest |psi| giving tension margin >= tau_req at each node (else the
-    psi with the best margin), then Gaussian smoothing of `smooth` cells."""
+    psi with the best margin), then Gaussian smoothing of `smooth` cells.
+    Needs scipy (LP)."""
+    from .workspace import tension_margin
+
     xs, ys = _grid(m, step)
     cands = np.radians(np.arange(-limit_deg, limit_deg + 1e-9, res_deg))
     order = np.argsort(np.abs(cands), kind="stable")

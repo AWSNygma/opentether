@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import copy
 import math
-import tomllib
+try:
+    import tomllib                     # Python >= 3.11
+except ModuleNotFoundError:            # Python 3.9/3.10 (BTT CB1 image)
+    from ._compat import ensure_tomllib
+    ensure_tomllib()
+    import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 

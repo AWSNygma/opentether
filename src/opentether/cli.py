@@ -9,9 +9,14 @@
     opentether check      IN.nc --machine M --origin X Y
     opentether simulate   IN.nc --machine M --origin X Y [--post] [--plot out.png]
 
-Exit codes: 0 ok; 1 invalid input / job not OK (check: out of bounds);
-2 usage error (argparse); 3 calibration did not converge; 4 calibration
-quality poor (output not written unless --force).
+Exit codes: 0 ok; 1 invalid input / job not OK (check: out of bounds at
+rest or under the expected load, or the pod loses support); 2 usage error
+(argparse); 3 calibration did not converge; 4 calibration quality poor
+(output not written unless --force).
+
+solve-cal runs on the Klipper host (BTT CB1: Python 3.9, numpy only): this
+module imports nothing beyond numpy at module level, the yaw map rebuild is
+skipped (old map kept, warning) when scipy is missing.
 """
 from __future__ import annotations
 
@@ -23,6 +28,10 @@ import time
 from pathlib import Path
 
 import numpy as np
+
+from ._compat import ensure_tomllib, have_scipy
+
+ensure_tomllib()
 
 EXIT_OK, EXIT_BAD, EXIT_USAGE, EXIT_NOCONV, EXIT_POOR = 0, 1, 2, 3, 4
 CORNER_PAIRS = [("bl", "br"), ("br", "tr"), ("tr", "tl"), ("tl", "bl"), ("bl", "tr"), ("br", "tl")]
@@ -67,24 +76,28 @@ def _add_post_options(p):
     g.add_argument("--no-ff", action="store_true", help="disable the load feed-forward")
     g.add_argument("--mu", type=float, help="foot friction coefficient (default: machine; skid 0.18, ball 0.03)")
     g.add_argument("--cut-force", type=float, default=8.0, help="cutting force while below the surface (N)")
-    g.add_argument("--cut-angle", type=float, default=25.0, help="cutting force rotation from -feed (deg)")
+    g.add_argument("--cut-angle", type=float, default=None,
+                   help="cutting force rotation from -feed (deg, CCW +); default from --spindle-rotation")
+    g.add_argument("--spindle-rotation", choices=["cw", "ccw"], default="cw",
+                   help="spindle rotation seen from above (Makita RT0701C: cw -> force 45 deg left of the "
+                        "feed); verify on the machine")
     g.add_argument("--torque", type=float, default=60.0, help="router reaction torque while cutting (N*mm)")
     g.add_argument("--surface-z", type=float, default=0.0, help="work z of the stock top (cutting below)")
     g.add_argument("--window", type=float, default=1.5, help="direction blend half-width (mm)")
     g.add_argument("--v0", type=float, default=3.0, help="speed ramp tanh(v/v0) (mm/s)")
     g.add_argument("--resample", type=float, default=1.0, help="max segment length while shifting (mm, <= 2)")
     g.add_argument("--max-dev", type=float, default=2.0, help="cap of the feed-forward shift (mm)")
-    g.add_argument("--accel", type=float, default=300.0, help="planner acceleration (mm/s^2)")
-    g.add_argument("--corner-model", choices=["plan", "klipper"], default="plan",
-                   help="junction speed model: plan (stop at > 8 deg, like dynamics.plan) or klipper")
-    g.add_argument("--scv", type=float, default=5.0, help="Klipper square_corner_velocity (mm/s)")
+    g.add_argument("--accel", type=float, default=100.0, help="planner acceleration = Klipper max_accel (mm/s^2)")
+    g.add_argument("--corner-model", choices=["plan", "klipper"], default="klipper",
+                   help="junction speed model: klipper (junction deviation, default) or plan (stop at > 8 deg)")
+    g.add_argument("--scv", type=float, default=0.5, help="Klipper square_corner_velocity (mm/s)")
     g.add_argument("--rapid-feed", type=float, default=3000.0, help="G0 feed (mm/min)")
     g.add_argument("--spinup", type=float, default=2.0, help="dwell after spindle start (s, 0 = none)")
     g.add_argument("--frame", choices=["work", "anchor"], default="work", help="output coordinates")
     g.add_argument("--grid-step", type=float, default=100.0, help="compliance grid step (mm)")
     g.add_argument("--chord-tol", type=float, default=0.01, help="arc chord tolerance (mm)")
-    g.add_argument("--yaw-model", choices=["lag", "free", "held"], default="lag",
-                   help="pod yaw response used for the shift: lag (default), free (settled), held")
+    g.add_argument("--yaw-model", choices=["lag", "free", "held"], default="free",
+                   help="pod yaw response used for the shift: free (settled, default), lag, held")
     g.add_argument("--yaw-tau", type=float, default=1.5, help="yaw settling time constant for --yaw-model lag (s)")
     g.add_argument("--dwell-ms", action="store_true", help="input G4 P is milliseconds (Marlin style)")
 
@@ -94,6 +107,7 @@ def _post_options(args):
 
     return PostOptions(
         feedforward=not args.no_ff, mu=args.mu, cut_force=args.cut_force, cut_angle_deg=args.cut_angle,
+        spindle_rotation=args.spindle_rotation,
         router_torque=args.torque, surface_z=args.surface_z, window=args.window, v0=args.v0,
         resample=args.resample, max_deviation=args.max_dev, accel=args.accel,
         corner_model=args.corner_model, square_corner_velocity=args.scv,
@@ -275,10 +289,67 @@ def quality_verdict(res, tape_resid_max=None):
     return v
 
 
+def tension_levels(data, raw=None, tol_mm=0.5, tol_N=3.0):
+    """Distinct pretension levels recorded at each calibration pose.
+    Records are grouped by poses_guess (within tol_mm). Inside a group two
+    records are the same level when their tension vectors agree within
+    tol_N on every line (the optional per-record "t_ref" list of the data
+    file is used instead when present). Returns (levels per pose group,
+    description of the levels for the report)."""
+    pg = np.asarray(data.poses_guess, float)
+    T = np.asarray(data.T, float)
+    tref = None if raw is None else raw.get("t_ref")
+    if tref is not None and len(tref) != len(pg):
+        tref = None
+    groups = []
+    for k in range(len(pg)):
+        for g in groups:
+            if np.max(np.abs(pg[g[0], :2] - pg[k, :2])) <= tol_mm:
+                g.append(k)
+                break
+        else:
+            groups.append([k])
+    per = []
+    for g in groups:
+        reps = []
+        for k in g:
+            same = [r for r in reps if (abs(float(tref[r]) - float(tref[k])) <= tol_N if tref is not None
+                                        else np.max(np.abs(T[r] - T[k])) <= tol_N)]
+            if not same:
+                reps.append(k)
+        per.append(len(reps))
+    if tref is not None:
+        desc = "t_ref " + ", ".join(f"{v:g}" for v in sorted(set(float(x) for x in tref))) + " N"
+    else:
+        mt = T.mean(axis=1)
+        desc = f"record mean tension {mt.min():.0f}-{mt.max():.0f} N"
+    return per, desc
+
+
+def _auto_fit(flag, per_pose, auto=True):
+    """--fit-ea / --fit-post: explicit choice, else (if `auto`) on when at
+    least half of the poses (and >= 3) were recorded at two or more tension
+    levels."""
+    if flag is not None:
+        return bool(flag)
+    multi = sum(1 for n in per_pose if n >= 2)
+    return auto and multi >= 3 and multi >= 0.5 * len(per_pose)
+
+
+POST_STIFFNESS_MAX = 5000.0      # N/mm; stiffer than this is reported as rigid (null)
+# Post compliance is fitted only on request. Monte Carlo (docs/simulation.md,
+# v0.2 section 4): with load-cell noise of 0.5-1 N per record the joint EA +
+# post fit splits the series compliance wrongly (Pro: EA error 23 % median,
+# 60 % p95, 4 of 64 machines get a model the post-processor rejects), while
+# the EA-only fit (EA then also carries the post and stepper compliance) stays
+# within 10 % / 17 % and halves the Pro's p95 part-size error. Set True to
+# auto-enable --fit-post with two-level data.
+FIT_POST_AUTO = False
+
+
 def cmd_solve_cal(args):
     from .calibration import CalOptions, calibrate
     from .export import calibration_record, load_machine_json, machine_json
-    from .yawmap import build_yaw_map
 
     try:
         data, raw = load_cal_data(args.data)
@@ -299,10 +370,17 @@ def cmd_solve_cal(args):
     if data.q.shape[1] != m.n:
         _err(f"data has {data.q.shape[1]} lines per pose, machine has {m.n}")
         return EXIT_BAD
+    warn = []
     if not data.tape:
-        _p("warning: no tape distances: the overall scale is weakly observable")
+        warn.append("no tape distances: the overall scale is weakly observable")
+    per_pose, levels = tension_levels(data, raw)
+    fit_ea = _auto_fit(args.fit_ea, per_pose)
+    fit_post = _auto_fit(args.fit_post, per_pose, auto=FIT_POST_AUTO)
+    if (fit_ea or fit_post) and sum(1 for n in per_pose if n >= 2) < 3:
+        warn.append("EA / post compliance requested but fewer than 3 poses have two tension levels: "
+                    "they are only weakly observable")
     opt = CalOptions(fit_scales=not args.no_scales, sigma_q=args.sigma_q, sigma_tape=args.sigma_tape,
-                     max_iter=args.max_iter)
+                     max_iter=args.max_iter, fit_EA=fit_ea, fit_post=fit_post)
     t = time.perf_counter()
     res = calibrate(m, data, opt)
     dt = time.perf_counter() - t
@@ -310,14 +388,36 @@ def cmd_solve_cal(args):
                 for (a, b), v in data.tape.items()}
     tmax = max((abs(v) for v in tape_res.values()), default=None)
     verdict = quality_verdict(res, tmax)
+    EA_new = float(m.EA * res.EA_factor)
+    cp = float(res.post_compliance)
+    k_post = None
+    if fit_post:
+        if cp > 1.0 / POST_STIFFNESS_MAX:
+            k_post = 1.0 / cp
+        elif cp < 0:
+            warn.append(f"fitted post compliance is negative ({cp * 1e3:.2f} um/N): posts treated as rigid")
+    if (fit_ea and not 0.6 <= res.EA_factor <= 1.6) or (k_post is not None and k_post < 150.0):
+        warn.append(f"implausible EA / post split (EA factor {res.EA_factor:.2f}, post "
+                    f"{'rigid' if k_post is None else f'{k_post:.0f} N/mm'}): load-cell noise biases it "
+                    "(sim: 0.4 N per record -> EA +12 %, 1 N -> EA x1.6-1.9). Average the tensions longer "
+                    "per record and check the load-cell calibration before using this result")
     summary = {"converged": res.converged, "iterations": res.iterations, "rms_mm": res.rms_mm,
                "verdict": verdict, "poses": int(data.q.shape[0]), "lines": m.n,
                "anchors_xy": {k: [float(v[0]), float(v[1])] for k, v in res.anchors.items()},
                "anchor_sigma_mm": {k: [float(x) for x in v] for k, v in res.anchor_sigma.items()},
                "scales": [float(x) for x in res.scales], "offsets": [float(x) for x in res.offsets],
-               "tape_residual_mm": tape_res, "seconds": dt, "output": None}
+               "tape_residual_mm": tape_res, "seconds": dt, "output": None,
+               "tension_levels": levels, "poses_with_two_levels": int(sum(1 for n in per_pose if n >= 2)),
+               "pose_groups": len(per_pose), "fit_ea": fit_ea, "fit_post": fit_post,
+               "EA_factor": float(res.EA_factor), "EA_N": EA_new,
+               "post_compliance_mm_per_N": cp if fit_post else None,
+               "anchor_stiffness_N_per_mm": k_post, "warnings": warn}
     if not args.json:
-        _p(f"calibration: {data.q.shape[0]} poses x {m.n} lines, {res.iterations} iterations, "
+        for w in warn:
+            _p("warning: " + w)
+        _p(f"calibration: {data.q.shape[0]} records ({len(per_pose)} poses, "
+           f"{summary['poses_with_two_levels']} with two or more tension levels; {levels}) x {m.n} lines, "
+           f"{res.iterations} iterations, "
            f"{'converged' if res.converged else 'NOT CONVERGED'} ({dt:.2f} s)")
         _p(f"rms payout residual {res.rms_mm:.4f} mm")
         _p("anchors (mm)                 sigma (mm)")
@@ -325,6 +425,18 @@ def cmd_solve_cal(args):
             a, s = res.anchors[c], res.anchor_sigma[c]
             _p(f"  {c}: {a[0]:9.2f} {a[1]:9.2f}     {s[0]:6.3f} {s[1]:6.3f}")
         _p("drum scales: " + " ".join(f"{x:.5f}" for x in res.scales))
+        if fit_ea:
+            _p(f"line EA: factor {res.EA_factor:.3f} -> {EA_new:.0f} N (config {m.EA:.0f} N)")
+        else:
+            _p(f"line EA: not fitted ({'single tension level' if summary['poses_with_two_levels'] < 3 else 'off'}),"
+               f" {m.EA:.0f} N kept")
+        if fit_post:
+            _p(f"post compliance: {cp * 1e3:.3f} um/N -> anchor_stiffness "
+               + (f"{k_post:.0f} N/mm" if k_post is not None else
+                  f"null (rigid or not identifiable, > {POST_STIFFNESS_MAX:.0f} N/mm)"))
+        else:
+            _p("post compliance: not fitted, anchor_stiffness null (rigid, as fitted; with --fit-ea the EA "
+               "factor carries the post and stepper compliance)")
         if tape_res:
             _p("tape residuals (mm): " + ", ".join(f"{k} {v:+.2f}" for k, v in tape_res.items()))
         _p(f"quality: {verdict}")
@@ -335,19 +447,38 @@ def cmd_solve_cal(args):
         code = EXIT_POOR
     if code == EXIT_OK or (args.force and res.converged):
         m2 = m.with_anchors(res.anchors)
-        ym = None
-        if not args.no_yaw_map:
-            ym = build_yaw_map(m2, step=args.yaw_step)
+        m2.EA = EA_new
+        # the fit assumed rigid posts unless fit_post: write what the anchors were fitted with
+        m2.anchor_stiffness = math.inf if k_post is None else float(k_post)
+        ym, ym_note = ym0, "old yaw map kept"
+        if args.no_yaw_map:
+            ym, ym_note = None, "no yaw map"
+        elif have_scipy():
+            from .yawmap import build_yaw_map
+
+            ym, ym_note = build_yaw_map(m2, step=args.yaw_step), "yaw map rebuilt"
+        else:
+            msg = ("scipy not available: yaw map not rebuilt, "
+                   + ("the previous map (built for the old anchors) is kept" if ym0 is not None else
+                      "the machine has no yaw map (yaw 0)")
+                   + "; rebuild with `opentether export --yaw-map` on a PC if needed")
+            warn.append(msg)
+            if not args.json:
+                _p("warning: " + msg)
         rec = calibration_record(res, method="solve-cal")
         rec.update({"verdict": verdict, "poses": int(data.q.shape[0]), "tape_residual_mm": tape_res,
-                    "data_file": str(args.data)})
+                    "data_file": str(args.data), "fit_ea": fit_ea, "fit_post": fit_post,
+                    "EA_factor": float(res.EA_factor), "EA_config_N": float(m.EA),
+                    "post_compliance_mm_per_N": cp if fit_post else None,
+                    "tension_levels": levels, "yaw_map": ym_note})
         d = machine_json(m2, offsets=res.offsets, scales=res.scales, yaw_map=ym, calibration=rec)
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(d, indent=1))
         summary["output"] = str(out)
+        summary["yaw_map"] = ym_note
         if not args.json:
-            _p(f"wrote {out}" + ("" if ym is None else " (yaw map rebuilt)"))
+            _p(f"wrote {out} ({ym_note})")
     elif not args.json:
         _p("output NOT written" + (" (use --force to write a poor calibration)" if code == EXIT_POOR else ""))
     if args.json:
@@ -420,7 +551,12 @@ def cmd_check(args):
     b = _bundle(args.machine)
     origin = _origin(args, b)
     opt = JobOptions(surface_z=args.surface_z, rotation_deg=args.rotation, overhang_allow=args.overhang_allow,
-                     accel=args.accel, rapid_feed=args.rapid_feed / 60.0, feas_step=args.feas_step)
+                     accel=args.accel, rapid_feed=args.rapid_feed / 60.0, feas_step=args.feas_step,
+                     corner_model=args.corner_model, square_corner_velocity=args.scv,
+                     loaded=not args.no_load, mu=args.mu, cut_force=args.cut_force,
+                     cut_angle_deg=args.cut_angle, spindle_rotation=args.spindle_rotation,
+                     router_torque=args.torque, support_margin=args.support_margin,
+                     support_extend=args.support_extend)
     try:
         rep = check_job(_read_text(args.input), b, origin, opt)
     except GCodeError as e:
@@ -501,8 +637,15 @@ def build_parser():
     p.add_argument("--sigma-q", type=float, default=0.05, help="payout noise (mm)")
     p.add_argument("--sigma-tape", type=float, default=1.0, help="tape noise (mm)")
     p.add_argument("--max-iter", type=int, default=200)
+    p.add_argument("--fit-ea", action=argparse.BooleanOptionalAction, default=None,
+                   help="fit a global line EA factor (default: on when the poses were recorded at two or "
+                        "more tension levels)")
+    p.add_argument("--fit-post", action=argparse.BooleanOptionalAction, default=None,
+                   help="also fit a global post compliance (needs two tension levels; default off: "
+                        "load-cell noise biases the EA / post split, see docs/toolchain.md)")
     p.add_argument("--yaw-step", type=float, default=100.0)
-    p.add_argument("--no-yaw-map", action="store_true")
+    p.add_argument("--no-yaw-map", action="store_true",
+                   help="write no yaw map (default: rebuild it; needs scipy, else the old map is kept)")
     p.add_argument("--force", action="store_true", help="write the result even if the quality is poor")
     p.add_argument("--json", action="store_true", help="print only a JSON summary")
     p.set_defaults(func=cmd_solve_cal)
@@ -527,13 +670,25 @@ def build_parser():
     _add_post_options(p)
     p.set_defaults(func=cmd_post)
 
-    p = sub.add_parser("check", help="job report; exit 1 if out of bounds")
+    p = sub.add_parser("check", help="job report; exit 1 if out of bounds (at rest or loaded) or support is lost")
     p.add_argument("input")
     _add_machine(p)
     _add_origin(p)
     p.add_argument("--surface-z", type=float, default=0.0)
     p.add_argument("--overhang-allow", type=float, default=20.0, help="pod overhang beyond the sheet before a warning (mm)")
-    p.add_argument("--accel", type=float, default=300.0)
+    p.add_argument("--support-margin", type=float, default=20.0,
+                   help="required distance of the centre of gravity inside the feet still on the sheet (mm)")
+    p.add_argument("--support-extend", type=float, default=0.0,
+                   help="supporting surface extends this far past the sheet (boards of the same thickness, mm)")
+    p.add_argument("--no-load", action="store_true", help="feasibility at zero load only (v0.1 behaviour)")
+    p.add_argument("--mu", type=float, help="foot friction for the loaded check (default: machine; ball 0.03, skid 0.18)")
+    p.add_argument("--cut-force", type=float, default=8.0, help="cutting force for the loaded check (N)")
+    p.add_argument("--cut-angle", type=float, default=None, help="cutting force rotation from -feed (deg)")
+    p.add_argument("--spindle-rotation", choices=["cw", "ccw"], default="cw")
+    p.add_argument("--torque", type=float, default=60.0, help="router reaction torque while cutting (N*mm)")
+    p.add_argument("--accel", type=float, default=100.0, help="planner acceleration for the time estimate")
+    p.add_argument("--corner-model", choices=["plan", "klipper"], default="klipper")
+    p.add_argument("--scv", type=float, default=0.5, help="Klipper square_corner_velocity (mm/s)")
     p.add_argument("--rapid-feed", type=float, default=3000.0, help="G0 feed (mm/min)")
     p.add_argument("--feas-step", type=float, default=50.0, help="feasibility grid step (mm)")
     p.add_argument("--json", help="write the report as JSON")

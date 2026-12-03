@@ -48,11 +48,57 @@ def test_batched_commands_match_statics(pro, lite):
 
 def test_stepper_spring_constant(pro):
     Fs, d0, ks, fs = D.stepper_params(pro)
+    g = pro.winch.gear_ratio
+    assert g == 6.0
     step_angle = 2 * math.pi / 200
-    k_theta = 0.59 * (math.pi / 2) / step_angle * 5 ** 2       # N*m/rad at the drum
+    t_eff = 0.59 * 1.5 / 2.0 * 0.9                              # 1.5 A run current, 90 % gear
+    assert D.STEPPER_HOLD_NM == pytest.approx(t_eff)
+    k_theta = t_eff * (math.pi / 2) / step_angle * g ** 2       # N*m/rad at the drum
     assert ks == pytest.approx(k_theta / 0.02075 ** 2 / 1e3, rel=1e-9)   # N/mm
-    assert 1650 < ks < 1780 and 140 < Fs < 145
-    assert fs == pytest.approx(0.1304, abs=1e-3)
+    assert Fs == pytest.approx(t_eff * g / 0.02075, rel=1e-9)
+    assert 1600 < ks < 1700 and 114 < Fs < 116                 # 115 N: pro.toml t_max note
+    assert fs == pytest.approx(2 * math.pi * 20.75 / (g * 200), rel=1e-9)   # 0.109 mm
+
+
+def test_post_compliance_plant_matches_statics(pro, lite):
+    """Compliant posts: the plant at rest under an external planar force
+    sits where statics.solve_pose (deflected anchors) puts it, and the
+    posts lean by the line pulls / anchor_stiffness."""
+    from opentether.kinematics import line_states
+    from opentether.statics import deflected_anchors, solve_pose
+
+    for m in (pro, lite):
+        assert m.anchor_stiffness == 500.0
+        xy = m.sheet_center() + np.array([-700.0, 250.0])
+        target = np.array([*xy, 0.0])
+        L0, _ = commanded_unstretched(m, target)
+        w_ext = np.array([6.0, -4.0, 150.0])
+        p_ref = solve_pose(m, L0, w_ext=w_ext, guess=target)
+        cfg = D.SimConfig(quantize=False, stepper=False, mu=0.0)
+        P = D._Plant([m], [cfg])
+        # plant equilibrium with the same external wrench (solve f_lines + w = 0)
+        p = target.copy()[None]
+        for _ in range(30):
+            f = D._planar(P, p, np.zeros((1, 3)), L0[None], iters=10)[0] + w_ext
+            J = np.zeros((3, 3))
+            for j, h in enumerate((1e-4, 1e-4, 1e-7)):
+                dp = np.zeros(3)
+                dp[j] = h
+                J[:, j] = (D._planar(P, p + dp, np.zeros((1, 3)), L0[None], iters=10)[0]
+                           - D._planar(P, p - dp, np.zeros((1, 3)), L0[None], iters=10)[0]) / (2 * h)
+            p = p - np.linalg.solve(J, f)[None]
+        # statics.line_forces stops after 6 fixed-point passes (~1e-5 mm left)
+        assert np.linalg.norm(p[0, :2] - p_ref[:2]) < 1e-4
+        assert abs(p[0, 2] - p_ref[2]) < 1e-7
+        D.settle_posts(P, p, L0[None])
+        A_plant = P.A[0] + np.pad(P.defl[0], ((0, 0), (0, 1)))
+        T = P.lines(p, np.zeros((1, 3)), L0[None], iters=0)[0][0]
+        st = line_states(m, p[0], A_plant)
+        assert np.allclose(deflected_anchors(m, st, T), A_plant, atol=1e-9)   # fixed point
+        assert 0.02 < np.abs(P.defl[0]).max() < 0.5                # ~0.1 mm at 500 N/mm
+        # rigid posts are stiffer: smaller deflection under the same load
+        pr = solve_pose(m.copy(anchor_stiffness=math.inf), L0, w_ext=w_ext, guess=target)
+        assert np.linalg.norm(pr[:2] - target[:2]) < np.linalg.norm(p_ref[:2] - target[:2])
 
 
 @pytest.mark.parametrize("name", ["pro", "lite"])
@@ -78,7 +124,7 @@ def test_stepper_compliance_shifts_pose_without_compensation(pro):
 
 
 def test_frictionless_step_settles_on_target_and_conserves_energy(lite):
-    m = lite.copy(damping_ratio=0.0)
+    m = lite.copy(damping_ratio=0.0, anchor_stiffness=math.inf)   # energy check needs rigid posts
     a = m.sheet_center()
     b = a + np.array([0.4, -0.3])
     t, P, V, C = hold(m, a, 1.5, step_to=b)
@@ -156,7 +202,7 @@ def test_yaw_torque_below_stiction_from_foot_friction(lite):
 
 
 def test_foot_loads_match_support_reaction(pro):
-    m = pro
+    m = pro.copy(anchor_stiffness=math.inf)
     pose = np.array([*(m.sheet_center() + [500, -200]), 0.03])
     L0, dist = commanded_unstretched(m, pose)
     P = D._Plant([m], [D.SimConfig()])

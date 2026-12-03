@@ -71,17 +71,16 @@ def batch():
 
 
 def ik_positions(d, x, y):
+    """Python reference IK incl. post compliance (commanded_unstretched)."""
     m, off, sc, ym = machine_from_json(d)
     pose = (x, y, ym(x, y))
-    st = K.line_states(m, pose)
-    T = S.tension_distribution(m, pose, rows=d["rows"], states=st).tension
-    L0 = K.unstretched(m, np.array([s.length for s in st]), T)
+    L0, _ = S.commanded_unstretched(m, pose, rows=d["rows"])
     return np.array([K.drum_angle(m, q) for q in (L0 - off) / sc]) * m.winch.drum_radius
 
 
 def _reference(d):
     base = ik_positions(d, *START)
-    step_dist = 2 * math.pi * d["winch"]["drum_radius"] / (200 * 16 * 5)
+    step_dist = 2 * math.pi * d["winch"]["drum_radius"] / (200 * 16 * d["winch"]["gear_ratio"])
     return [(ik_positions(d, x, y) - base) / step_dist for x, y in WAYPOINTS], step_dist
 
 
@@ -155,7 +154,7 @@ def test_batch_rejects_move_outside_workspace(batch):
 
 JOB = """SET_KINEMATIC_POSITION X=1470 Y=860 Z=50
 G28 Z
-START_JOB DUST=1
+START_JOB DUST=1 TRIM=0
 G21
 G54
 SET_WORK_ORIGIN
@@ -197,7 +196,9 @@ def test_batch_shipped_config_and_macros(batch, variant, tmp_path):
         txt = (cfgdir / f).read_text().replace("~/printer_data", str(data))
         txt = re.sub(r"canbus_uuid: CHANGE-ME", "canbus_uuid: 0e0d81e4210c", txt)
         # batch mode has no load-cell data: keep the stale-data trip quiet
-        txt = txt.replace("safety_action: pause", "safety_action: pause\nsafety_stale_time: 100000")
+        txt = txt.replace("safety_action: auto", "safety_action: auto\nsafety_stale_time: 100000")
+        # SET_KINEMATIC_POSITION (stands in for TETHER_HOME) needs force_move
+        txt = txt.replace("enable_force_move: False", "enable_force_move: True")
         (tmp_path / f).write_text(txt)
     (tmp_path / "opentether_machine.json").write_text(
         (REPO / "config" / "machines" / ("%s.machine.json" % variant)).read_text())

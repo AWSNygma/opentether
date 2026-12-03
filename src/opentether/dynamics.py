@@ -15,6 +15,12 @@ Plant model (docs/simulation.md has the derivation and the assumptions):
   line, puts the rotor mode near 300 Hz, far above the pod modes). If a
   line asks for more than F_s the motor slips: the tension is capped at F_s
   and the event is counted.
+* **Post compliance** (v0.2): every post moves in xy by (sum of the pulls
+  of its lines) / Machine.anchor_stiffness, the same model as
+  statics.deflected_anchors. Posts are massless; the deflection is a state
+  that is updated by a few fixed-point passes per time step (warm start,
+  linearised path-length change u . d_delta), so the plant and the
+  controller (command_lengths) agree exactly at rest.
 * **Microstep quantisation**: commanded unstretched lengths are rounded to
   one microstep of payout; optional periodic microstep position error.
 * **Feet**: the table reaction (total normal force and centre of pressure,
@@ -49,7 +55,13 @@ from .config import Machine
 from .statics import commanded_unstretched, default_rows
 
 G = 9.81
-STEPPER_HOLD_NM = 0.59          # NEMA17 17HS19-2004S1 class, rated current
+STEPPER_RATED_NM = 0.59         # NEMA17 17HS19-2004S1 class, holding torque at 2.0 A
+STEPPER_RATED_A = 2.0
+STEPPER_RUN_A = 1.5             # v0.2 run current (config/machines/*.toml t_max note)
+GEAR_EFFICIENCY = 0.9           # GT2 belt stage (conservative), applied to the holding torque
+# Effective holding torque seen through the gear: 0.59 * 1.5 / 2.0 * 0.9 = 0.398 N*m;
+# at 6:1 and r = 20.75 mm that is F_s = 115 N of line force (pro.toml t_max note).
+STEPPER_HOLD_NM = STEPPER_RATED_NM * STEPPER_RUN_A / STEPPER_RATED_A * GEAR_EFFICIENCY
 
 
 # ----------------------------------------------------------- vectorised lines
@@ -120,8 +132,13 @@ class Segment:
     cutting: bool
 
 
-def plan(segments, accel=300.0, junction_angle_deg=8.0, dt=0.002):
-    """Simple look-ahead trapezoidal planner. Returns t, xy, v_xy, cutting."""
+def plan(segments, accel=300.0, junction_angle_deg=8.0, dt=0.002, corner_model="plan",
+         square_corner_velocity=5.0):
+    """Simple look-ahead trapezoidal planner. Returns t, xy, v_xy, cutting.
+
+    corner_model 'plan': full speed through junctions <= junction_angle_deg,
+    stop at sharper ones; 'klipper': Klipper's junction deviation from
+    square_corner_velocity (same formula as post.junction_speeds)."""
     segs = [s for s in segments if np.linalg.norm(s.p1 - s.p0) > 1e-9]
     n = len(segs)
     if n == 0:
@@ -130,9 +147,14 @@ def plan(segments, accel=300.0, junction_angle_deg=8.0, dt=0.002):
     dirs = [(s.p1 - s.p0) / l for s, l in zip(segs, L)]
     vmax = np.array([s.feed for s in segs])
     vj = np.zeros(n + 1)
+    jd = square_corner_velocity ** 2 * (math.sqrt(2) - 1) / accel
     for k in range(1, n):
         cosang = float(np.clip(np.dot(dirs[k - 1], dirs[k]), -1, 1))
-        if math.degrees(math.acos(cosang)) <= junction_angle_deg:
+        if corner_model == "klipper":
+            sin_d2 = math.sqrt(max(0.5 * (1 + cosang), 0.0))
+            vc = math.sqrt(sin_d2 / (1 - sin_d2) * jd * accel) if sin_d2 < 0.999999 else math.inf
+            vj[k] = min(vmax[k - 1], vmax[k], vc)
+        elif math.degrees(math.acos(cosang)) <= junction_angle_deg:
             vj[k] = min(vmax[k - 1], vmax[k])
     for k in range(n):  # forward
         vj[k + 1] = min(vj[k + 1], math.sqrt(vj[k] ** 2 + 2 * accel * L[k]))
@@ -233,7 +255,9 @@ def _external(cfg, m, v_dir_xy, cutting, mu, cut):
 
 def stepper_params(m: Machine, hold_torque=STEPPER_HOLD_NM):
     """(F_s [N], d0 [mm], k_s [N/mm], full step of line [mm]) of the winch
-    torque-angle spring seen at the line."""
+    torque-angle spring seen at the line. hold_torque = effective holding
+    torque at the run current after the gear losses (default 0.398 N*m:
+    0.59 N*m rated at 2 A, run at 1.5 A, 90 % gear efficiency)."""
     w = m.winch
     r_m = w.drum_radius * 1e-3
     Fs = hold_torque * w.gear_ratio / r_m
@@ -253,39 +277,77 @@ def _model_line_arrays(m: Machine, anchors=None):
 
 
 def structure_rows(m: Machine, poses, anchors=None):
-    """Batched structure matrix (K, 6, n) and path lengths (K, n)."""
+    """Batched structure matrix (K, 6, n) and path lengths (K, n). anchors:
+    (n,3) for all poses or (K,n,3) per pose (default: the machine's)."""
     poses = np.atleast_2d(np.asarray(poses, float))
-    E, ez, sg, arr, A = _model_line_arrays(m, anchors)
-    L, ux, uy, uz, lx, ly, lz = _geom_arrays(E[None], ez[None], sg[None], arr[None], A[None],
+    E, ez, sg, arr, A = _model_line_arrays(m, anchors if anchors is None or np.ndim(anchors) == 2 else None)
+    if anchors is not None and np.ndim(anchors) == 3:
+        A = np.asarray(anchors, float)
+    else:
+        A = A[None]
+    L, ux, uy, uz, lx, ly, lz = _geom_arrays(E[None], ez[None], sg[None], arr[None], A,
                                              m.exit_radius, m.stock_thickness, poses)
     W = np.stack([ux, uy, uz, ly * uz - lz * uy, lz * ux - lx * uz, lx * uy - ly * ux], axis=1)
     return W, L
 
 
+def corner_matrix(m: Machine) -> np.ndarray:
+    """(n, n) 1 where two lines end on the same post."""
+    c = [t.corner for t in m.tethers]
+    return np.array([[1.0 if a == b else 0.0 for b in c] for a in c])
+
+
+def post_deflection(m: Machine, T, ux, uy, G=None):
+    """xy deflection (..., n, 2) of each line's anchor: (sum of the pulls
+    -T u of the lines on that post) / anchor_stiffness (statics model)."""
+    k = m.anchor_stiffness
+    if not math.isfinite(k):
+        return np.zeros(np.shape(T) + (2,))
+    G = corner_matrix(m) if G is None else G
+    Fx = -np.einsum("ij,...j->...i", G, T * ux)
+    Fy = -np.einsum("ij,...j->...i", G, T * uy)
+    return np.stack([Fx, Fy], -1) / k
+
+
 def command_lengths(m: Machine, poses, w_target=None, rows=None):
     """Flex-compensated unstretched lengths for many poses at once: same
-    result as statics.commanded_unstretched (closed form, batched; poses where
-    a bound becomes active fall back to the scalar active-set solver).
-    Returns L0 (K,n) and planned tensions (K,n)."""
+    result as statics.commanded_unstretched (closed form, batched, incl. the
+    post-compliance iteration; poses where a bound becomes active fall back
+    to the scalar active-set solver). Returns L0 (K,n) and planned tensions
+    (K,n)."""
     poses = np.atleast_2d(np.asarray(poses, float))
     rows = default_rows(m) if rows is None else rows
     K = len(poses)
-    W6, L = structure_rows(m, poses)
+    n = m.n
     scale = np.array([1.0 if r < 3 else 1e-2 for r in rows])
-    W = W6[:, rows, :] * scale[None, :, None]
     w = np.zeros((K, len(rows))) if w_target is None else np.asarray(w_target, float) * scale
     t_ref = float(m.t_ref)
-    n = m.n
     T0 = np.full((K, n), t_ref)
-    pinv = np.linalg.pinv(W)
-    rhs = w - np.einsum("krn,kn->kr", W, T0)
-    T = T0 + np.einsum("knr,kr->kn", pinv, rhs)
+
+    def closed_form(W6):
+        W = W6[:, rows, :] * scale[None, :, None]
+        pinv = np.linalg.pinv(W)
+        rhs = w - np.einsum("krn,kn->kr", W, T0)
+        return T0 + np.einsum("knr,kr->kn", pinv, rhs)
+
+    W6, L = structure_rows(m, poses)
+    T = closed_form(W6)
     bad = np.any((T < m.t_min - 1e-9) | (T > m.t_max + 1e-9), axis=1)
+    if math.isfinite(m.anchor_stiffness):
+        A0 = m.anchor_array()
+        G = corner_matrix(m)
+        for _ in range(4):
+            d = post_deflection(m, T, W6[:, 0, :], W6[:, 1, :], G)
+            A = np.broadcast_to(A0, (K,) + A0.shape).copy()
+            A[..., :2] += d
+            W6, L = structure_rows(m, poses, A)
+            T = closed_form(W6)
+            bad |= np.any((T < m.t_min - 1e-9) | (T > m.t_max + 1e-9), axis=1)
+    L0 = (m.internal_length + L) / (1.0 + T / m.EA)
     for k in np.nonzero(bad)[0]:
         wt = None if w_target is None else np.asarray(w_target, float)[k]
-        _, dist = commanded_unstretched(m, poses[k], rows=rows, w_target=wt)
+        L0[k], dist = commanded_unstretched(m, poses[k], rows=rows, w_target=wt)
         T[k] = dist.tension
-    L0 = (m.internal_length + L) / (1.0 + T / m.EA)
     return L0, T
 
 
@@ -389,6 +451,13 @@ class _Plant:
             Pf.append(Am.T @ np.linalg.inv(Am @ Am.T))
         self.Pf = np.array(Pf)                                        # (B,F,3)
         self.alive = np.ones((B, n))
+        # post compliance (massless posts, deflection state per line)
+        kp = np.array([mm.anchor_stiffness for mm in machines], float)
+        self.has_post = bool(np.isfinite(kp).any())
+        self.inv_kp = np.where(np.isfinite(kp), 1.0 / np.where(np.isfinite(kp), kp, 1.0), 0.0)[:, None]
+        self.G = np.array([corner_matrix(mm) for mm in machines])          # (B,n,n)
+        self.defl = np.zeros((B, n, 2))
+        self.post_iters = 2
         self.break_t = np.full((B, n), np.inf)
         for b, c in enumerate(cfgs):
             for i, tb in (c.line_break or {}).items():
@@ -399,12 +468,8 @@ class _Plant:
                 groups.setdefault(id(c.extra_wrench), [c.extra_wrench, np.zeros((B, 1))])[1][b] = 1.0
         self.extra_groups = [tuple(v) for v in groups.values()]
 
-    # line tensions (B,n) and geometry
-    def lines(self, pose, vel, L0):
-        L, ux, uy, uz, lx, ly, lz = _geom_arrays(self.E, self.ez, self.sg, self.arr, self.A,
-                                                 self.r, self.stock, pose)
-        e = self.Lint + L - L0
-        kl = self.EA / L0
+    # static line tension (B,n) for a stretch e (incl. the stepper spring)
+    def _tension(self, e, kl):
         ep = np.maximum(e, 0.0)
         Tl = kl * ep
         slip = np.zeros(e.shape, bool)
@@ -422,6 +487,32 @@ class _Plant:
             Ts = np.where(slip, Fs, Ts)
             Tl = np.where(self.stepper, Ts, Tl)
             slip &= self.stepper
+        return Tl * self.alive, slip
+
+    # line tensions (B,n) and geometry
+    def lines(self, pose, vel, L0, iters=None):
+        """Tensions, geometry and slip flags. With compliant posts the
+        anchors sit at A + defl (state, warm start); `iters` fixed-point
+        passes update defl with the path change linearised about the
+        evaluated geometry (exact once converged)."""
+        A = self.A
+        if self.has_post:
+            A = self.A.copy()
+            A[..., :2] += self.defl
+        L, ux, uy, uz, lx, ly, lz = _geom_arrays(self.E, self.ez, self.sg, self.arr, A,
+                                                 self.r, self.stock, pose)
+        e = self.Lint + L - L0
+        kl = self.EA / L0
+        Tl, slip = self._tension(e, kl)
+        if self.has_post:
+            d_prev = d = self.defl
+            for _ in range(self.post_iters if iters is None else iters):
+                Fx = -np.einsum("bij,bj->bi", self.G, Tl * ux)
+                Fy = -np.einsum("bij,bj->bi", self.G, Tl * uy)
+                d = np.stack([Fx, Fy], -1) * self.inv_kp[..., None]
+                de = ux * (d[..., 0] - d_prev[..., 0]) + uy * (d[..., 1] - d_prev[..., 1])
+                Tl, slip = self._tension(e + de, kl)
+            self.defl = d
         mz = lx * uy - ly * ux
         Ldot = -(ux * vel[:, 0:1] + uy * vel[:, 1:2] + mz * vel[:, 2:3])
         T = np.maximum(Tl + self.damp * Ldot, 0.0) * self.alive
@@ -448,13 +539,14 @@ def _equilibrium(P: _Plant, L0, guess, iters=30):
     p = guess.copy()
     z = np.zeros_like(p)
     steps = np.array([1e-4, 1e-4, 1e-7])
+    settle_posts(P, p, L0)
     for _ in range(iters):
-        f = _planar(P, p, z, L0)
+        f = _planar(P, p, z, L0, iters=8)
         J = np.zeros((P.B, 3, 3))
         for j in range(3):
             dp = np.zeros(3)
             dp[j] = steps[j]
-            J[:, :, j] = (_planar(P, p + dp, z, L0) - _planar(P, p - dp, z, L0)) / (2 * steps[j])
+            J[:, :, j] = (_planar(P, p + dp, z, L0, iters=8) - _planar(P, p - dp, z, L0, iters=8)) / (2 * steps[j])
         # damped Newton: robust when lines are slack (J rank deficient)
         lam = 1e-6 * np.maximum(np.abs(J).max(axis=(1, 2)), 1e-9)[:, None, None]
         Jt = np.transpose(J, (0, 2, 1))
@@ -464,11 +556,18 @@ def _equilibrium(P: _Plant, L0, guess, iters=30):
         p = p + dp
         if np.max(np.abs(dp[:, :2])) < 1e-10:
             break
+    settle_posts(P, p, L0)
     return p
 
 
-def _planar(P, pose, vel, L0):
-    T, (ux, uy, uz, lx, ly, lz, mz), _ = P.lines(pose, vel, L0)
+def settle_posts(P: _Plant, pose, L0, iters=40):
+    """Converge the post deflection state at a fixed pose (static use)."""
+    if P.has_post:
+        P.lines(pose, np.zeros_like(pose), L0, iters=iters)
+
+
+def _planar(P, pose, vel, L0, iters=None):
+    T, (ux, uy, uz, lx, ly, lz, mz), _ = P.lines(pose, vel, L0, iters)
     return np.stack([np.sum(T * ux, 1), np.sum(T * uy, 1), np.sum(T * mz, 1)], 1)
 
 

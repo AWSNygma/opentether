@@ -103,6 +103,101 @@ def test_solve_cal_recovers_anchors(tmp, capsys, nominal, seed):
     assert d["yaw_map"] is not None
 
 
+def _cal_data_two_levels(tmp, seed=7, nominal="pro", EA_rel=-0.2, k_post=300.0, t_ref_key=False):
+    m = load_machine(nominal)
+    rng = np.random.default_rng(seed)
+    truth = perturbed_truth(m, rng)
+    truth.machine.EA = m.EA * (1 + EA_rel)
+    truth.machine.anchor_stiffness = k_post
+    poses = plan_poses(m, 7, 4)
+    q, T, _ = measure(truth, poses, rng, t_refs=[15, 45])
+    tape = tape_from_anchors(truth.machine.anchors_xy, 1.0, rng)
+    mfile = tmp / f"{nominal}_nominal2.machine.json"
+    write_machine_json(mfile, m)
+    data = {"schema": 1, "machine_file": mfile.name, "poses_guess": np.repeat(poses, 2, axis=0).tolist(),
+            "q": q.tolist(), "T": T.tolist(), "tape": {f"{a}-{b}": v for (a, b), v in tape.items()}}
+    if t_ref_key:
+        data["t_ref"] = [15.0, 45.0] * len(poses)
+    p = tmp / f"cal2_{nominal}_{seed}.json"
+    p.write_text(json.dumps(data))
+    return p, mfile, truth
+
+
+@pytest.mark.parametrize("t_ref_key", [False, True])
+def test_solve_cal_fits_ea_and_post_with_two_levels(tmp, capsys, t_ref_key):
+    data, mfile, truth = _cal_data_two_levels(tmp, t_ref_key=t_ref_key)
+    out = tmp / "cal2_out.machine.json"
+    # default with two levels: EA fitted (it carries the post compliance too), posts rigid
+    rc = main(["solve-cal", str(data), "-o", str(out), "--json", "--no-yaw-map"])
+    s = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc == 0, s
+    assert s["fit_ea"] and not s["fit_post"] and s["poses_with_two_levels"] >= 20
+    d = json.loads(out.read_text())
+    assert d["anchor_stiffness"] is None and d["EA"] < 0.95 * 45000.0
+    m, *_ = load_machine_json(out)
+    err = max(float(np.linalg.norm(m.anchors_xy[c] - truth.machine.anchors_xy[c])) for c in m.anchors_xy)
+    assert err < 1.5
+    # --fit-post: EA and post compliance separately
+    rc = main(["solve-cal", str(data), "-o", str(out), "--json", "--no-yaw-map", "--fit-post"])
+    s = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc == 0, s
+    assert s["fit_ea"] and s["fit_post"]
+    d = json.loads(out.read_text())
+    # 36 kN true, 45 kN config; EA and post compliance partly trade off
+    assert d["EA"] == pytest.approx(truth.machine.EA, rel=0.12)
+    assert d["anchor_stiffness"] == pytest.approx(300.0, rel=0.5)
+    assert d["calibration"]["fit_ea"] and d["calibration"]["EA_config_N"] == 45000.0
+    m, *_ = load_machine_json(out)
+    err = max(float(np.linalg.norm(m.anchors_xy[c] - truth.machine.anchors_xy[c])) for c in m.anchors_xy)
+    assert err < 1.0
+    # explicit --no-fit-*: EA kept, posts written as rigid (what the fit assumed)
+    rc = main(["solve-cal", str(data), "-o", str(out), "--no-fit-ea", "--no-fit-post", "--no-yaw-map"])
+    txt = capsys.readouterr().out
+    # a deliberately mis-specified fit (EA 20 % off, soft posts, neither fitted)
+    # may be rejected as poor (4) or not converge (3); both write nothing
+    assert rc in (0, 3, 4)
+    if rc == 0:
+        d = json.loads(out.read_text())
+        assert d["EA"] == 45000.0 and d["anchor_stiffness"] is None
+    assert "not fitted" in txt
+
+
+def test_solve_cal_single_level_does_not_fit_ea(tmp, capsys):
+    data, mfile, truth = _cal_data(tmp, 3)
+    out = tmp / "cal1_out.machine.json"
+    assert main(["solve-cal", str(data), "-o", str(out), "--json", "--no-yaw-map"]) == 0
+    s = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert not s["fit_ea"] and not s["fit_post"] and s["anchor_stiffness_N_per_mm"] is None
+    assert json.loads(out.read_text())["EA"] == 45000.0
+
+
+def test_solve_cal_runs_without_scipy(tmp):
+    """CB1 image: numpy only. solve-cal must import and run, keep the old
+    yaw map and warn."""
+    data, mfile, truth = _cal_data(tmp, 3)
+    m = load_machine("pro")
+    from opentether.yawmap import zero_map
+    write_machine_json(mfile, m, yaw_map=zero_map(m, 400.0))
+    out = tmp / "noscipy.machine.json"
+    code = (
+        "import sys, importlib.abc\n"
+        "class Block(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, name, path, target=None):\n"
+        "        if name == 'scipy' or name.startswith('scipy.'):\n"
+        "            raise ImportError('blocked: ' + name)\n"
+        "sys.meta_path.insert(0, Block())\n"
+        "from opentether.cli import main\n"
+        f"rc = main(['solve-cal', {str(data)!r}, '--machine', {str(mfile)!r}, '-o', {str(out)!r}])\n"
+        "assert not any(k == 'scipy' or k.startswith('scipy.') for k in sys.modules)\n"
+        "sys.exit(rc)\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=REPO,
+                       env={"PYTHONPATH": str(REPO / "src"), "PATH": "/usr/bin:/bin"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "scipy not available" in r.stdout and "old yaw map kept" in r.stdout
+    d = json.loads(out.read_text())
+    assert d["yaw_map"] is not None and d["calibration"]["yaw_map"] == "old yaw map kept"
+
+
 def test_solve_cal_text_output(tmp, capsys):
     data, mfile, truth = _cal_data(tmp, 5)
     out = tmp / "cal_text.machine.json"
@@ -151,12 +246,49 @@ def test_post_check_and_out_of_bounds(tmp, job, pro_json, capsys):
 
 
 def test_check_reports_overhang(tmp, job, capsys):
-    # job at the sheet's left edge: pod overhangs the sheet by ~140 - 0 mm
-    rc = main(["check", str(job), "--machine", "pro", "--origin", "250", "800", "--overhang-allow", "50"])
+    # job starting on the sheet's left edge (sheet origin x = 400): the pod body
+    # overhangs by its half width (140 mm), two feet leave the sheet -> NOT OK
+    rc = main(["check", str(job), "--machine", "pro", "--origin", "400", "1000", "--overhang-allow", "50"])
     txt = capsys.readouterr().out
     assert "pod overhang   max 140 mm" in txt
     assert "overhang       line" in txt
-    assert rc in (0, 1)
+    assert "SUPPORT LOST" in txt and "NOT OK" in txt
+    assert rc == 1
+    # 140 mm in from the edge the feet (118 mm out) stay on the sheet with 22 mm to spare
+    rc = main(["check", str(job), "--machine", "pro", "--origin", "540", "1000"])
+    txt = capsys.readouterr().out
+    assert rc == 0, txt
+    assert "SUPPORT LOST" not in txt
+    # boards of the same thickness around the sheet carry the feet
+    rc = main(["check", str(job), "--machine", "pro", "--origin", "400", "1000", "--support-extend", "200"])
+    assert rc == 0, capsys.readouterr().out
+
+
+def test_check_loaded_feasibility(tmp, capsys):
+    """Near a post the lines hold the pod at rest but not against the
+    expected friction + cutting load in the motion direction."""
+    from opentether.config import load_machine
+    from opentether.jobs import JobOptions, check_job
+
+    m = load_machine("lite")
+    job = "G21 G90\nM3\nG0 X0 Y0\nG0 Z5\nG1 Z-1 F300\nG1 X150 F1500\nG1 Y150\nG1 X0\nG1 Y0\nG0 Z5\nM5\n"
+    found = None
+    for x in np.arange(300.0, 900.0, 20.0):
+        r0 = check_job(job, m, (x, x), JobOptions(loaded=False, support_extend=500))
+        r1 = check_job(job, m, (x, x), JobOptions(support_extend=500))
+        assert r1.min_margin_loaded_N is not None and r0.min_margin_loaded_N is None
+        assert r1.min_margin_N <= r0.min_margin_N + 1e-9
+        if r0.ok and not r1.ok:
+            found = (x, r1)
+            break
+    assert found is not None
+    x, r1 = found
+    assert r1.out_of_bounds and r1.min_margin_zero_load_N >= 0 > r1.min_margin_loaded_N
+    assert any("cannot hold the expected load" in w for w in r1.warnings)
+    # skids (mu 0.18) need more capacity than ball feet at the same place
+    rs = check_job(job, m, (x + 200, x + 200), JobOptions(mu=0.18, support_extend=500))
+    rb = check_job(job, m, (x + 200, x + 200), JobOptions(support_extend=500))
+    assert rs.min_margin_loaded_N < rb.min_margin_loaded_N
 
 
 def test_simulate_smoke(tmp, job, pro_json, capsys):

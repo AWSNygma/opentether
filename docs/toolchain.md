@@ -21,8 +21,8 @@ The G-code is in the **work frame** (X0 Y0 = the origin you chose in CAM,
 Z0 = stock top). The firmware works in the **anchor frame** (BL post =
 (0, 0), see `docs/kinematics.md`). Every command takes `--origin X Y`: the
 anchor-frame position of work X0 Y0. Default: the sheet origin from the
-machine file (the sheet's bottom-left corner, (250, 250) for the reference
-layout). `--rotation DEG` rotates the work frame. Klipper's G92 offset is a
+machine file (the sheet's bottom-left corner, (400, 400) for the v0.2
+reference layout with the posts 400 mm out). `--rotation DEG` rotates the work frame. Klipper's G92 offset is a
 pure translation, so with a rotation use `post --frame anchor`: the output
 is then in anchor coordinates and needs no G92 offset.
 
@@ -30,10 +30,13 @@ At the machine: jog the bit to the work origin (or use a macro that moves
 to the anchor position given in the G-code header), touch off Z on the
 stock top, `G92 X0 Y0 Z0`, then run the post-processed file.
 
-The sheet corners are outside the usable workspace (tension margin < 0
-within about 50 mm of each corner for the Pro with a yaw map, about 75 mm
-for the Lite). An origin at the sheet corner is fine as a coordinate, but
-the bit cannot go there; nor can a CAM end move `G0 X0 Y0`.
+With the v0.2 layout (posts 400 mm out) the whole sheet is inside the
+zero-load workspace. Under load it is not: `check` evaluates every motion
+sample with the expected friction and cutting load (section "Check and
+simulate"). The pod also needs support: its ball feet sit 118 mm from the
+spindle, so the bit cannot come closer than about 140 mm to a sheet edge
+(118 mm + the 20 mm support margin) unless boards of the same thickness
+surround the sheet (`check --support-extend`).
 
 ## Recommended CAM settings
 
@@ -79,17 +82,18 @@ statistics, bounds, tools and all parser warnings.
 | `--no-ff` | on | disable the load feed-forward |
 | `--mu` | machine (skid 0.18 / ball 0.03) | foot friction coefficient |
 | `--cut-force` | 8 N | cutting force while z < surface |
-| `--cut-angle` | 25 deg | rotation of the cutting force from -feed (sign depends on climb/conventional) |
+| `--spindle-rotation` | cw | `cw` (Makita RT0701C seen from above): the cutting force points back and 45 deg to the LEFT of the feed (`--cut-angle -45`); `ccw`: +45 deg. Not yet measured on hardware: verify (see below) |
+| `--cut-angle` | from `--spindle-rotation` | rotation of the cutting force from -feed (deg, counter-clockwise positive); overrides the rotation default |
 | `--torque` | 60 N*mm | router reaction torque while cutting |
 | `--surface-z` | 0 | stock top in work z |
 | `--window` | 1.5 mm | half-width of the direction blend |
 | `--v0` | 3 mm/s | speed ramp tanh(v / v0) |
 | `--resample` | 1 mm | max segment length while shifting (<= 2 mm); unneeded points are removed again (Douglas-Peucker, 0.002 mm) |
 | `--max-dev` | 2 mm | cap of the shift (warning with count if hit) |
-| `--accel` | 300 mm/s^2 | planner model acceleration |
-| `--corner-model` | plan | junction speeds: `plan` = dynamics.plan (stop above 8 deg), `klipper` = junction deviation from `--scv` (square_corner_velocity, 5 mm/s) |
-| `--rapid-feed` | 3000 mm/min | G0 feed |
-| `--yaw-model`, `--yaw-tau` | lag, 1.5 s | pod yaw response (see below) |
+| `--accel` | 100 mm/s^2 | planner model acceleration = Klipper `max_accel` of the v0.2 cfg |
+| `--corner-model` | klipper | junction speeds: `klipper` = junction deviation from `--scv` (square_corner_velocity 0.5 mm/s, v0.2 cfg); `plan` = dynamics.plan (stop above 8 deg) |
+| `--rapid-feed` | 3000 mm/min | G0 feed (= max_velocity 50 mm/s) |
+| `--yaw-model`, `--yaw-tau` | free | pod yaw response (see below); `lag` uses `--yaw-tau` (1.5 s) |
 | `--grid-step` | 100 mm | compliance grid |
 | `--frame` | work | `anchor` writes anchor coordinates |
 
@@ -124,11 +128,27 @@ with
   a 100 mm grid over the job and interpolated bilinearly (within 3 % of the
   exact K^-1 F).
 * yaw: a position-only shift cannot set the yaw moment, and K couples x, y
-  and yaw (strongly near the edges). `free` uses the settled yaw (yaw
-  condensed out, like workspace.evaluate_grid); `held` assumes the yaw never
-  slips; `lag` (default) lets the yaw follow the settled value with a time
-  constant `--yaw-tau` along the planned motion. 1.5 s fits dynamics.py.
-  The yaw state is kept through stops and Z moves, so plunges stay vertical.
+  and yaw (strongly near the edges). `free` (default since v0.2) uses the
+  settled yaw (yaw condensed out, like workspace.evaluate_grid); `held`
+  assumes the yaw never slips; `lag` lets the yaw follow the settled value
+  with a time constant `--yaw-tau` along the planned motion (the v0.1
+  default, fitted to the old single-Coulomb plant). With per-foot friction
+  the yaw settles in milliseconds while the pod slides, and `free` cuts
+  3-5x closer at the edges (docs/simulation.md, v0.2 section 1). In `lag`
+  the yaw state is kept through stops and Z moves, so plunges stay
+  vertical.
+* cutting-force direction: for slotting with a clockwise router (Makita
+  RT0701C, seen from above) the chip-load model (`opentether.cutting`)
+  puts the mean force on the pod about 45 deg to the left of the feed
+  (-44.6 deg at 17k rpm / 2000 mm/min, -48 deg at 10k rpm). v0.1 used +25
+  deg (to the right), which made the feed-forward add error instead of
+  removing it. The sign is a model result, not a measurement: before
+  relying on it, cut a straight slot at constant feed with the pod on two
+  load cells (or watch which way the pod is pushed with the feed-forward
+  off, `--no-ff`) and set `--cut-angle` if it differs. Partial-width
+  profiling (climb vs conventional) changes the angle; the slot value is
+  the default because roughing and profiling passes in sheet goods are
+  mostly full width.
 
 Measured with `opentether simulate` (dynamics.simulate on the re-parsed
 output, without wrench feed-forward, error against the original path):
@@ -139,16 +159,19 @@ Limits:
 
 * It is a quasi-static compensation of the expected load. Wrong mu or cut
   force leave the difference (`simulate --plant-mu/--plant-cut-force`
-  checks the sensitivity). Cut force direction depends on climb vs
-  conventional milling; the default matches dynamics.py.
-* Inertia (m a, about 2.5 N at 300 mm/s^2) and line oscillation are not
+  checks the sensitivity). Cut force direction depends on the spindle
+  rotation and on climb vs conventional milling (above).
+* Inertia (m a, about 1 N at 100 mm/s^2) and line oscillation are not
   compensated.
 * The yaw coupling near the edges limits position-only compensation (see
   above). The ideal wrench-level feed-forward in the firmware would remove
   it; that needs a load/feed-forward input in the Klipper kinematics.
-* The speed model must match the firmware planner. `plan` matches the
-  simulator; with Klipper's junction deviation use `--corner-model klipper
-  --scv <square_corner_velocity> --accel <max_accel>`.
+* The speed model must match the firmware planner. The defaults match the
+  v0.2 Klipper cfg (`max_accel 100`, `square_corner_velocity 0.5`,
+  `max_velocity 50`); change `--accel` / `--scv` together with the cfg.
+  With scv 0.5 Klipper slows small-segment arcs (a 60 mm radius circle in
+  2.5 deg segments to about 21 mm/s); the post and the simulator
+  (`dynamics.plan(corner_model="klipper")`) model this.
 * Static friction at stops is not modelled: at rest the command equals the
   target and the pod stops within the friction band (mu m g / k, up to about
   0.3 mm in the soft direction at the centre).
@@ -164,16 +187,39 @@ opentether simulate job.nc --machine pro.machine.json --origin 600 400 --post [-
 ```
 
 `check` reports bounding boxes (work, cut, anchor), cut / air-feed / rapid
-length, estimated time (dynamics.plan trapezoid model in 3D with `--accel`,
-plus dwells; tool changes not included), tools, spindle speeds, deepest z
-and cut levels, max feed, the minimum tension margin and every
-**out-of-bounds** range with line numbers (tension margin < 0 with the yaw
-map; LP on a 50 mm grid, exact evaluation in cells near the boundary),
-pod **overhang** beyond the sheet (280 x 280 footprint at the bit, rotated by
-the yaw map; ranges above `--overhang-allow`, default 20 mm) and where a
-foot leaves the sheet, cutting outside the sheet (wrong origin?) and rapids
-below the surface. Exit code 1 if anything is out of bounds or the program
-has errors.
+length, estimated time (trapezoid model in 3D with `--accel` and Klipper's
+junction deviation, `--corner-model klipper --scv 0.5`, plus dwells; tool
+changes not included), tools, spindle speeds, deepest z and cut levels, max
+feed, and:
+
+* **workspace, at rest and loaded**: the tension margin (largest tau with
+  every line in [t_min + tau, t_max - tau]) at zero load with the yaw map
+  (LP on a 50 mm grid, exact near the boundary), and under the load the
+  lines must hold in the actual motion direction of each move: foot
+  friction mu m g against the motion (any XY move, rapids too) plus, below
+  the surface, the cutting force (`--cut-force`, direction from
+  `--spindle-rotation` / `--cut-angle`) and the router torque (`--torque`).
+  The loaded margin uses the planar rows (Fx, Fy, Mz; the table takes the
+  tilting moments) on a 100 mm x 16-direction grid, exact LP near the
+  boundary. A sample is **out of bounds** if either margin is negative;
+  ranges are listed with line numbers. `--mu` defaults to the machine's
+  feet (ball 0.03, skid 0.18); `--no-load` restores the v0.1 zero-load
+  check. The LP says a distribution exists; the actual tensions under load
+  follow from the line stiffness, which is what `simulate` shows.
+* **support**: the centre of gravity must stay at least `--support-margin`
+  (20 mm) inside the convex hull of the foot contacts still on the sheet
+  (ball feet: points; skids: 40 mm discs). One ball over the edge already
+  puts the centre on the diagonal of the other three (margin 0), so the
+  check fails as soon as a foot leaves the sheet. **SUPPORT LOST** ranges
+  make the job NOT OK. `--support-extend MM` counts a surface of the same
+  height around the sheet (offcuts of the stock thickness).
+* pod **overhang** beyond the sheet (body footprint from the machine,
+  280 x 328 mm, rotated by the yaw map; warning above `--overhang-allow`,
+  20 mm), where a foot leaves the sheet, cutting outside the sheet (wrong
+  origin?) and rapids below the surface.
+
+Exit code 1 if anything is out of bounds (at rest or loaded), support is
+lost or the program has errors.
 
 `simulate` plans the job (Z moves and actions are holds), runs
 dynamics.simulate for `raw`, `post` (post-processed and re-parsed) and
@@ -215,14 +261,51 @@ Input (schema 1):
 * `tape` (optional, strongly recommended: sets the scale): post-to-post
   distances in mm, keys `"a-b"` with corners `bl br tr tl`.
 
+Optional: `"t_ref": [..]` (one pretension level per record). v0.2 records
+every pose at two pretension levels (e.g. 15 and 45 N; the records of one
+pose share its `poses_guess` row). Without `t_ref` the levels are detected
+from the tensions (records of the same pose whose tension vectors differ by
+more than 3 N on some line).
+
 The solver is `calibration.calibrate` (Levenberg-Marquardt, offsets and drum
 scales fitted; `--no-scales`, `--sigma-q 0.05`, `--sigma-tape 1.0`,
-`--max-iter 200`). On success it writes OUT with the new anchors, offsets
-c_i, scales s_i, a rebuilt yaw map (`--yaw-step 100`, `--no-yaw-map`) and
-`calibration` = `export.calibration_record` plus `verdict`, `poses`,
-`tape_residual_mm`, `data_file`. It prints the rms payout residual, the
-anchors with their 1-sigma, drum scales, tape residuals and a quality
-verdict:
+`--max-iter 200`). Line EA and the post compliance are only observable with
+data at two or more pretension levels:
+
+* `--fit-ea` / `--no-fit-ea`: global EA factor (EA_true / EA_config).
+  Default: on when at least half of the poses (and at least 3) have two or
+  more levels, else off. The fitted EA then carries the whole series
+  compliance of line, post and stepper (it comes out a few % below the
+  line's own EA).
+* `--fit-post` / `--no-fit-post`: also fit one compliance for all posts.
+  **Default off** (opt in with `--fit-post`). The Monte Carlo
+  (docs/simulation.md, v0.2 section 4) shows that load-cell noise of
+  0.5-1 N per record biases the EA / post split (Pro: EA +15 % at 0.5 N,
+  +75 % at 1 N, post stiffness a third of the true value; 4 of 64 sampled
+  Pro machines got a model the post-processor rejects), while the EA-only
+  fit stays within 10 % (median) and gives the Pro half the p95 part-size
+  error. `cli.FIT_POST_AUTO = True` restores auto-on.
+* The output machine JSON gets `EA` = config EA x factor and
+  `anchor_stiffness` = 1 / compliance in N/mm, or `null` (rigid) when the
+  posts were not fitted, the fit is above 5000 N/mm or negative. Writing
+  `null` when not fitted is deliberate: without `--fit-post` the solver
+  assumes rigid posts, and the anchors and EA it returns are only
+  consistent with that.
+* With `--fit-post` the fitted compliance also absorbs the stepper rotor lag
+  (the firmware does not pay it out; 1/1665 mm/N per line at 1.5 A), so it
+  comes out about 1 um/N higher than the posts alone (300 N/mm posts fit as
+  about 200-225 N/mm without load-cell noise).
+* solve-cal warns when the result is implausible (EA factor outside
+  0.6-1.6 or posts below 150 N/mm): average the tensions longer per record
+  and check the load cells.
+
+On success it writes OUT with the new anchors, offsets c_i, scales s_i, EA,
+anchor_stiffness, the yaw map and `calibration` = `export.calibration_record`
+plus `verdict`, `poses`, `tape_residual_mm`, `data_file`, `fit_ea`,
+`fit_post`, `EA_factor`, `EA_config_N`, `post_compliance_mm_per_N`,
+`tension_levels`, `yaw_map`. It prints the rms payout residual, the anchors
+with their 1-sigma, drum scales, EA and post stiffness, tape residuals and a
+quality verdict:
 
 * good: rms <= 0.1 mm and every anchor sigma <= 1 mm
 * fair: rms <= 0.3 mm and sigma <= 3 mm (or a tape residual > 5 mm)
@@ -230,15 +313,30 @@ verdict:
 
 `--json` prints a single JSON object instead (converged, iterations,
 rms_mm, verdict, anchors_xy, anchor_sigma_mm, scales, offsets,
-tape_residual_mm, seconds, output).
+tape_residual_mm, fit_ea, fit_post, EA_factor, EA_N,
+post_compliance_mm_per_N, anchor_stiffness_N_per_mm, tension_levels,
+poses_with_two_levels, warnings, seconds, output, yaw_map).
 
 Exit codes: 0 written; 1 invalid input (unreadable file, shape mismatch,
 NaN, bad tape key, wrong line count); 2 usage error; 3 not converged
 (nothing written); 4 quality poor (nothing written unless `--force`).
 
-Synthetic test (`tests/test_cli.py`, data from `simcal.perturbed_truth` /
-`measure`, 15 poses, tape sigma 1 mm): anchors recovered within 1.24 mm
-(Pro) and 0.60 mm (Lite).
+**On the Klipper host** (BTT CB1 image: Python 3.9, numpy only) solve-cal
+imports nothing beyond numpy. The yaw map rebuild needs scipy (LP); without
+it solve-cal keeps the yaw map of the input machine JSON (built for the old
+anchors; small anchor changes move the optimal yaw very little) and prints
+a warning; rebuild it on a PC with `opentether export --yaw-map` or `tape
+--update ... --yaw-map` if needed. The CLI installs a `tomllib` shim on
+Python < 3.11 (machine JSON files do not need TOML;
+`opentether._compat`). Checked with Python 3.9.6 + numpy 2.0.2 and scipy
+blocked (`tests/test_cli.py::test_solve_cal_runs_without_scipy` blocks
+scipy in a subprocess).
+
+Synthetic tests (`tests/test_cli.py`, data from `simcal.perturbed_truth` /
+`measure`, tape sigma 1 mm, load-cell noise 0.4 N): 15 poses at one level,
+anchors within 2 mm; 28 poses x 2 levels with EA 20 % low and 300 N/mm
+posts: default (EA only) anchors within 1.5 mm; `--fit-post`: EA within
+12 %, post stiffness within 50 %, anchors within 1 mm.
 
 ## Other commands
 

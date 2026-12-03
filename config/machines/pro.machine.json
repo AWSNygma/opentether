@@ -233,7 +233,9 @@
    0.0,
    95.0
   ],
-  "friction": 0.03
+  "friction": 0.03,
+  "foot_type": "ball",
+  "inertia_z_kgm2": 0.14
  },
  "anchor_stiffness": 500.0,
  "sheet_origin": [

@@ -1,5 +1,6 @@
-"""Winch module (one line): drum, gears, motor mount, tension sensor,
-fairlead + exit pulley block. Modelled at the TR corner of the lower deck
+"""Winch module (one line): drum, GT2 belt drive (stock 16T motor pulley,
+printed 96T drum pulley, closed-loop 9 mm belt), slotted motor mount, tension
+sensor, fairlead + exit pulley block. Modelled at the TR corner of the lower deck
 (pod frame, positive x/y); the right-hand variant is the mirror image.
 
 Line route (TR, lower deck, z0 = levels.lo):
@@ -15,7 +16,7 @@ import cadquery as cq
 
 from . import params as P
 from .common import (box, cyl, cyl_between, ycyl, xcyl, tube, hexprism, slot_y,
-                     slot_z, spur_gear, union_all, cut_all)
+                     slot_z, union_all, cut_all, belt_loop_y)
 
 
 def layout(p, z0=None) -> dict:
@@ -30,7 +31,11 @@ def layout(p, z0=None) -> dict:
     a = math.radians(p.motor_angle)          # BL convention: 210 deg = outward, down
     L["motor_x"] = p.drum_x - p.centre_dist * math.cos(a)   # outward (+x at TR)
     L["motor_z"] = L["drum_z"] + p.centre_dist * math.sin(a)
-    L["mesh_dir"] = (-math.cos(a), math.sin(a))              # drum -> motor, (x, z)
+    L["drive_dir"] = (-math.cos(a), math.sin(a))             # drum -> motor unit vector, (x, z)
+    # upper (tight) belt span tangent angle on the drum pulley, TR frame (deg from +x)
+    beta = math.degrees(math.asin((p.rp_drum - p.rp_motor) / p.centre_dist))
+    L["belt_beta"] = beta
+    L["belt_alpha"] = math.degrees(math.atan2(L["drive_dir"][1], L["drive_dir"][0])) + 90.0 - beta
     L["sr"] = [(p.sr_x1, z0 - p.sr_line_r, "fixed"),
                (p.sr_xc, z0 + p.sr_zc_off, "centre"),
                (p.sr_x3, z0 - p.sr_line_r, "fixed")]
@@ -43,6 +48,12 @@ def layout(p, z0=None) -> dict:
     return L
 
 
+def hex_bore_corners(clearance):
+    """Across-corners size for hexprism() of a bore that slides on the REX
+    shaft (7 mm across flats + clearance)."""
+    return (P.HEX_SHAFT["across_flats"] + clearance) / math.cos(math.radians(30))
+
+
 # ====================================================================== drum
 def drum(p, fast=False) -> cq.Workplane:
     """Helical-groove drum, axis along y, two 608 seats, line anchor."""
@@ -51,7 +62,7 @@ def drum(p, fast=False) -> cq.Workplane:
     land = root + 1.3
     yo, yi = p.y_flange_out[0], p.y_flange_in[1]          # 154 .. 92
     length = yo - yi
-    # model along +z from 0 (inner end, gear side) to length (outer end)
+    # model along +z from 0 (inner end, pulley side) to length (outer end)
     zg0 = p.y_flange_in[1] - yi                            # 0
     g_in, g_out = p.groove_inner_y - yi, p.groove_outer_y - yi   # 3 .. 59
     body = cq.Workplane("XY").circle(land).extrude(length)
@@ -69,20 +80,10 @@ def drum(p, fast=False) -> cq.Workplane:
         prof = cq.Workplane("XZ").center(rr, g_in + 0.5).circle(0.85)
         sw = cq.Solid.sweep(prof.wires().val(), [], helix, isFrenet=True)
         body = body.cut(cq.Workplane().add(sw))
-    # bore: 608 press seats both ends, relief between
-    seat = P.B608["od"] / 2 + P.PRESS / 2
-    body = body.cut(cyl_between(seat, -1, P.B608["w"]))
-    body = body.cut(cyl_between(seat, length - P.B608["w"], length + 1))
-    body = body.cut(cyl_between(9.0, 0, length))          # bearing shoulder 18 dia
-    body = body.cut(cyl_between(seat - 1.5, P.B608["w"] + 2, length - P.B608["w"] - 2))  # lightening
-    # gear bolt circle: 4x M3 inserts in the inner flange face
-    for k in range(4):
-        a = math.radians(45 + 90 * k)
-        body = body.cut(cyl_between(P.INSERT["M3"] / 2, -1, 6, 15 * math.cos(a), 15 * math.sin(a)))
-    # gear locating pins (2x 3 mm) to take torque off the screws
-    for a in (0, 180):
-        x, y = 15 * math.cos(math.radians(a)), 15 * math.sin(math.radians(a))
-        body = body.union(cyl_between(1.45, -3, 0.0, x, y))
+    # bore: the drum slides on an 8 mm REX (rounded-hex) shaft; bore is a 7 mm
+    # hex so the shaft drives it while it slides axially (self-traversing). The
+    # shaft itself is carried by two 608 in the frame, not in the drum.
+    body = body.cut(hexprism(hex_bore_corners(0.25), length + 2, (0, 0, length / 2)))
     # line anchor: radial cross hole at the first dead turn + axial M3 set screw
     za = g_in + p.pitch * 0.5
     body = body.cut(xcyl(1.1, 0, land + 2, 0, za))
@@ -95,93 +96,155 @@ def drum(p, fast=False) -> cq.Workplane:
 
 
 def drum_departure_y(p, paid_turns: float) -> float:
-    """|y| of the departure point (TR) after `paid_turns` turns paid out."""
-    return p.run_y + p.pitch * (p.fleet_center_turns - paid_turns)
+    """|y| of the departure point (TR). v0.2 self-traversing drum: the follower
+    keeps the departure fixed in space at run_y for every payout."""
+    return p.run_y
 
 
-# ====================================================================== gears
-def gear60(p, fast=False) -> cq.Workplane:
-    """60T m1 spur gear, rim + 6 mm web + hub, bolted to the drum inner flange."""
+# ====================================================================== belt drive
+def pulley96_y(p):
+    """Axial layout of the printed drum pulley: (teeth y0, teeth y1, flange y1, hub y0, hub y1)."""
+    yc = (p.y_belt[0] + p.y_belt[1]) / 2
+    t0, t1 = yc - 5.5, yc + 5.5                     # 11 mm toothed face for the 9 mm belt
+    return t0, t1, t1 + 1.2, p.y_inner_wall[0] + 3.0, p.y_drive[0] - 0.5
+
+
+def pulley96(p, fast=False) -> cq.Workplane:
+    """Printed GT2 96T pulley for a 9 mm belt (pitch dia 61.1, OD 60.6), one
+    guide flange on the drum side (the double-flanged 16T sets the tracking).
+    Hub with a 7 mm hex bore on the REX shaft, axially fixed by an M3 set screw
+    in a heat-set insert. Built along +z from the motor side, then placed."""
     L = layout(p)
-    face = p.gear_face
-    # addendum 0.8 m on the 60T: tip relief against the 12T pinion's undercut zone
-    g = spur_gear(p.gear_m, p.gear_z, face, fast=fast, addendum=0.8)
-    g = g.cut(tube(27.0, 19.5, face, (0, 0, face / 2 + 6.0)))       # web 6 mm at the motor side
-    g = g.cut(cyl_between(7.0, -1, face + 1))                       # clears the 12 mm axle spacer
-    for k in range(4):                                              # M3 to the drum inserts
-        a = math.radians(45 + 90 * k)
-        x, y = 15 * math.cos(a), 15 * math.sin(a)
-        g = g.cut(cyl_between(P.CLR["M3"] / 2, -1, face + 1, x, y))
-        g = g.cut(cyl_between(3.2, -1, 3.2, x, y))                  # head counterbore (motor side)
-    for a in (0, 180):                                              # drum locating pins
-        g = g.cut(cyl_between(1.6, face - 4, face + 1, 15 * math.cos(math.radians(a)), 15 * math.sin(math.radians(a))))
-    for k in range(6):                                              # web lightening holes
+    t0, t1, f1, h0, h1 = pulley96_y(p)
+    r_od = p.rp_drum - P.GT2["pld"]                 # 30.30
+    rim_in = 26.0
+    z = lambda y: y - h0                            # local z from the hub start
+    g = cyl_between(r_od, z(t0), z(t1)).cut(cyl_between(rim_in, z(t0) - 1, z(t1) + 1))
+    g = g.union(cyl_between(r_od + 1.0, z(t1), z(f1)))                       # guide flange (r 31.3)
+    g = g.union(cyl_between(rim_in + 0.5, z(f1) - 5.0, z(f1)))               # web, drum side
+    g = g.union(cyl_between(9.0, z(h0), z(h1)))                              # hub
+    for k in range(6):                                                       # web lightening holes
         a = math.radians(30 + 60 * k)
-        g = g.cut(cyl_between(3.2, -1, 7, 23.25 * math.cos(a), 23.25 * math.sin(a)))
-    # z = face faces the drum (y = 92); z = 0 faces the motor plate (y = 72)
-    g = g.rotate((0, 0, 0), (1, 0, 0), -90)
-    return g.translate((L["drum_x"], p.y_gear[1], L["drum_z"]))
+        g = g.cut(cyl_between(4.5, z(f1) - 6, z(f1) + 1, 17.5 * math.cos(a), 17.5 * math.sin(a)))
+    if not fast:
+        # GT2 grooves (approximation of the 2 mm profile: r 0.6 at OD - 0.16,
+        # depth 0.76). Use a pulley generator for the final print if preferred.
+        rc = r_od - 0.16
+        pts = [(rc * math.cos(2 * math.pi * k / p.pulley_drum_z), rc * math.sin(2 * math.pi * k / p.pulley_drum_z))
+               for k in range(p.pulley_drum_z)]
+        grooves = cq.Workplane("XY").pushPoints(pts).circle(0.6).extrude(t1 - t0 + 0.2).translate((0, 0, z(t0) - 0.2))
+        g = g.cut(grooves)
+    g = g.cut(hexprism(hex_bore_corners(0.2), h1 - h0 + 2, (0, 0, (h1 - h0) / 2)))
+    # M3 set screw: radial heat-set insert in the hub, between the web and the drum
+    g = g.cut(xcyl(P.INSERT["M3"] / 2, 2.5, 9.5, 0, z(h1) - 2.3))
+    g = g.rotate((0, 0, 0), (1, 0, 0), -90)         # local z -> +y
+    return g.translate((L["drum_x"], h0, L["drum_z"]))
 
 
-def pinion12(p, fast=False) -> cq.Workplane:
+def pulley16(p) -> cq.Workplane:
+    """Stock GT2 16T pulley (steel/aluminium, 5 mm bore, 9 mm belt), placeholder."""
     L = layout(p)
-    face = p.gear_face
-    hub = p.y_pinion_hub[0] - p.y_pinion_hub[1]
-    g = spur_gear(p.gear_m, p.pinion_z, face, fast=fast).translate((0, 0, hub))
-    g = g.union(cyl_between(6.0, 0, hub + 0.01))
-    # D bore 5 mm with flat
-    sd = P.NEMA17["shaft_d"] + 0.15
-    bore = cyl_between(sd / 2, -1, face + hub + 1).cut(box(sd / 2 - P.NEMA17["shaft_flat"], 5, -5, 5, -2, face + hub + 2))
-    g = g.cut(bore)
-    # M3 set screw onto the flat + nut trap in the hub
-    g = g.cut(xcyl(1.7, 0, 7, 0, hub / 2 + 0.25))
-    g = g.cut(box(3.0, 5.6, -3.0, 3.0, -1, hub / 2 + 3.2))
-    # mesh phase: a tooth gap of the pinion faces the gear tooth on the line of centres
-    g = g.rotate((0, 0, 0), (0, 0, 1), 180.0 / p.pinion_z)
-    # hub at y = 68 (motor side), teeth 72..92
-    g = g.rotate((0, 0, 0), (1, 0, 0), -90)      # local z -> +y (hub on the motor side)
-    return g.translate((L["motor_x"], p.y_pinion_hub[1], L["motor_z"]))
+    q = P.PULLEY16
+    y0 = p.y_pulley16[0]
+    mx, mz = L["motor_x"], L["motor_z"]
+    ya = y0 + q["hub_l"]
+    yb = ya + q["flange_t"]
+    yc = yb + q["teeth_l"]
+    parts = [ycyl(q["hub_d"] / 2, y0, ya, mx, mz), ycyl(q["flange_d"] / 2, ya, yb, mx, mz),
+             ycyl(p.rp_motor - P.GT2["pld"], yb, yc, mx, mz), ycyl(q["flange_d"] / 2, yc, yc + q["flange_t"], mx, mz)]
+    return union_all(parts).cut(ycyl(q["bore"] / 2, y0 - 1, yc + 2, mx, mz))
+
+
+def belt(p, slot=0.0) -> cq.Workplane:
+    """Closed GT2 9 mm belt around both pulleys (pitch line +0.38 back, -1.0 to
+    the tooth tips). `slot` moves the motor along the line of centres."""
+    L = layout(p)
+    dx, dz = L["drive_dir"]
+    mx, mz = L["motor_x"] + dx * slot, L["motor_z"] + dz * slot
+    g = P.GT2
+    return belt_loop_y([(L["drum_x"], L["drum_z"], p.rp_drum), (mx, mz, p.rp_motor)],
+                       g["back"], g["pld"] + g["tooth_h"], *p.y_belt)
 
 
 # ====================================================================== motor mount
+MOUNT_X = (8.0, 92.0)
+
+
+def motor_zone_x(p, margin=1.0):
+    """x range kept clear for the NEMA17 body over the full tension-slot travel."""
+    L = layout(p)
+    dx, _ = L["drive_dir"]
+    s0, s1 = p.tension_slot
+    xs = [L["motor_x"] + dx * s for s in (s0, s1)]
+    h = P.NEMA17["size"] / 2 + margin
+    return min(xs) - h, max(xs) + h
+
+
+def motor_zone_z(p, dz=0.0, margin=1.0):
+    L = layout(p)
+    _, ddz = L["drive_dir"]
+    s0, s1 = p.tension_slot
+    zs = [L["motor_z"] + ddz * s for s in (s0, s1)]
+    h = P.NEMA17["size"] / 2 + margin
+    return min(zs) - h + dz, max(zs) + h + dz
+
+
+def motor_mount_bolts(p):
+    """x of the M4 bolts from the motor-mount flanges into the deck-frame rails
+    (bottom, top). Bottom bolts only outside the motor zone."""
+    x0, x1 = MOUNT_X
+    xm0 = motor_zone_x(p)[0]
+    bottom = [x for x in (x0 + 6.0, x0 + 28.0) if x < xm0 - 6.0]
+    top = [x0 + 10, x1 - 10, (x0 + x1) / 2]
+    return bottom, top
+
+
 def motor_mount(p) -> cq.Workplane:
-    """Inner axle support + slotted NEMA17 mount (centre distance 36 +- 1)."""
+    """Inner shaft support + NEMA17 mount with a tensioning slot along the line
+    of centres (GT2 belt). In the motor zone the plate reaches down to the deck
+    bottom (z0 - 28) because the motor sits low (clears the load cell/yoke with
+    the tight belt span)."""
     L = layout(p)
     y1, y0 = p.y_inner_wall           # 67.5 .. 62.5
     zb, zt = L["z0"] - 20.0, L["z0"] + 44.0
-    x0, x1 = 8.0, 92.0
+    zlow = L["z0"] - 28.0
+    x0, x1 = MOUNT_X
+    xm0, xm1 = motor_zone_x(p)
     plate = box(x0, x1, y0, y1, zb, zt)
-    # flanges onto the deck frame rails (bottom, top), towards the motor side
-    plate = plate.union(box(x0, x1, y0 - 0.0, y1 + 0.0, zb, zb + 0.01))
-    plate = plate.union(box(x0, x1, y0 - 6, y0, zb, zb + 5))      # bottom flange
-    plate = plate.union(box(x0, x1, y0 - 6, y0, zt - 5, zt))      # top flange
+    plate = plate.union(box(xm0 - 1.5, x1, y0, y1, zlow, zb + 0.01))           # low extension under the motor
+    plate = plate.union(box(x0, xm0 - 1.5, y0 - 6, y0, zb, zb + 5))           # bottom flange
+    plate = plate.union(box(x0, x1, y0 - 6, y0, zt - 5, zt))                  # top flange
     # stiffening ribs on the motor side
     for x in (x0 + 2.4, x1 - 2.4):
         plate = plate.union(box(x - 1.2, x + 1.2, y0 - 6, y0, zb, zt))
-    # axle boss (inner support of the fixed 8 mm axle) with M3 pinch
-    plate = plate.union(ycyl(11, y1, y1 + 2.0, L["drum_x"], L["drum_z"]))
-    plate = plate.cut(ycyl(P.CLR["M8"] / 2, y0 - 10, y1 + 5, L["drum_x"], L["drum_z"]))
+    plate = plate.union(box(xm0 - 2.7, xm0 - 0.3, y0 - 6, y0, zlow, zt))       # rib at the motor zone edge
+    # inner 608 seat for the REX shaft (self-traversing): boss with a 22 mm
+    # bore 7 mm deep from the inner face + an 8.4 through hole for the 8 mm tip
+    plate = plate.union(ycyl(13.0, 58.0, 69.5, L["drum_x"], L["drum_z"]))
+    plate = plate.cut(ycyl(P.B608["od"] / 2 + P.PRESS / 2, 58.0, 58.0 + P.B608["w"], L["drum_x"], L["drum_z"]))
+    plate = plate.cut(ycyl(P.CLR["M8"] / 2, 57.0, 69.6, L["drum_x"], L["drum_z"]))
     # motor: 22 mm boss slot + 4 M3 slots along the line of centres
     mx, mz = L["motor_x"], L["motor_z"]
-    dx, dz = L["mesh_dir"]
-    s = 1.0
-    plate = plate.cut(slot_y(mx - dx * s, mz - dz * s, mx + dx * s, mz + dz * s,
+    dx, dz = L["drive_dir"]
+    s0, s1 = p.tension_slot
+    plate = plate.cut(slot_y(mx + dx * s0, mz + dz * s0, mx + dx * s1, mz + dz * s1,
                              P.NEMA17["boss_d"] + 0.6, y0 - 10, y1 + 5))
     hp = P.NEMA17["hole_pitch"] / 2
     for ex in (-hp, hp):
         for ez in (-hp, hp):
-            plate = plate.cut(slot_y(mx + ex - dx * s, mz + ez - dz * s, mx + ex + dx * s,
-                                     mz + ez + dz * s, P.CLR["M3"], y0 - 10, y1 + 5))
-    # M3 head counterbores on the gear side
-    for ex in (-hp, hp):
-        for ez in (-hp, hp):
-            plate = plate.cut(slot_y(mx + ex - dx * s, mz + ez - dz * s, mx + ex + dx * s,
-                                     mz + ez + dz * s, 6.4, y1 - 2.0, y1 + 1))
-    # clear the motor body footprint in the flanges
-    plate = plate.cut(box(mx - 21.5, mx + 21.5, y0 - 7, y0, mz - 21.5, mz + 21.5))
+            plate = plate.cut(slot_y(mx + ex + dx * s0, mz + ez + dz * s0, mx + ex + dx * s1,
+                                     mz + ez + dz * s1, P.CLR["M3"], y0 - 10, y1 + 5))
+            # M3 head counterbores on the belt side
+            plate = plate.cut(slot_y(mx + ex + dx * s0, mz + ez + dz * s0, mx + ex + dx * s1,
+                                     mz + ez + dz * s1, 6.4, y1 - 2.0, y1 + 1))
+    # clear the motor body (whole slot travel) in the flanges and ribs
+    zz0, zz1 = motor_zone_z(p)
+    plate = plate.cut(box(xm0, xm1 + 5, y0 - 7, y0, zz0, zz1))
     # M4 holes in the flanges (to inserts in the deck rails)
-    for x in (x0 + 10, x1 - 10, (x0 + x1) / 2):
+    bot, top = motor_mount_bolts(p)
+    for x in bot:
         plate = plate.cut(cyl_between(P.CLR["M4"] / 2, zb - 1, zb + 6, x, y0 - 3))
+    for x in top:
         plate = plate.cut(cyl_between(P.CLR["M4"] / 2, zt - 6, zt + 1, x, y0 - 3))
     # lightening window above the drum axle
     plate = plate.cut(box(16, 50, y0 - 1, y1 + 1, L["drum_z"] + 15, zt - 8))
@@ -189,9 +252,31 @@ def motor_mount(p) -> cq.Workplane:
 
 
 def axle_spacer_inner(p) -> cq.Workplane:
+    """Shaft spacer over the round 8 mm tip between the outer 608 and the drum
+    outer flange; sets the drum's home (fully-wound) position on the shaft."""
     L = layout(p)
-    y0, y1 = p.y_inner_wall[0] + 2.0, p.y_flange_in[1]
-    return ycyl(6.0, y0, y1, L["drum_x"], L["drum_z"]).cut(ycyl(P.CLR["M8"] / 2, y0 - 1, y1 + 1, L["drum_x"], L["drum_z"]))
+    y0, y1 = p.y_flange_out[0] + 0.5, p.y_flange_out[0] + 4.0
+    return ycyl(7.0, y0, y1, L["drum_x"], L["drum_z"]).cut(ycyl(P.CLR["M8"] / 2, y0 - 1, y1 + 1, L["drum_x"], L["drum_z"]))
+
+
+def follower(p) -> cq.Workplane:
+    """Fixed follower tooth (PTFE or printed), bolted to the sensor bracket,
+    that rides in the empty groove next to the departure point and advances the
+    self-traversing drum one groove pitch per turn. Modelled at the departure
+    (x = drum_x, y = run_y, drum bottom)."""
+    L = layout(p)
+    x, z0 = L["drum_x"], L["z0"]
+    root = p.drum_root_r
+    # small body standing up from the deck floor to the groove, with a tooth
+    base = box(x - 7, x + 7, p.run_y - 5, p.run_y + 5, L["deck_bot"], z0 - root - 2)
+    post = box(x - 4, x + 4, p.run_y - 2.5, p.run_y + 2.5, L["deck_bot"], z0 - root + 0.6)
+    tip = box(x - P.FOLLOWER["tip_w"] / 2, x + P.FOLLOWER["tip_w"] / 2, p.run_y - 1.0, p.run_y + 1.0,
+              z0 - root - 1.0, z0 - root + 1.4)
+    f = union_all([base, post, tip])
+    # M3 to the sensor bracket / deck floor
+    for dy in (-3.0, 3.0):
+        f = f.cut(cyl_between(P.CLR["M3"] / 2, L["deck_bot"] - 1, L["deck_bot"] + 10, x, p.run_y + dy))
+    return f
 
 
 # ====================================================================== sensor
@@ -207,9 +292,10 @@ def roller_sleeve(p, kind="fixed") -> cq.Workplane:
     t = t.cut(ycyl(seat, y_in - 1, y_in + P.B625["w"], x, z))
     t = t.cut(ycyl(seat, y_out - P.B625["w"], y_out + 1, x, z))
     t = t.cut(ycyl(6.5, y_in, y_out, x, z))
-    # shallow crown-free lands at the ends keep the line on the roller
-    t = t.union(ycyl(p.sr_sleeve_r + 1.5, y_out - 1.5, y_out, x, z).cut(ycyl(seat, y_out - 2, y_out + 1, x, z)))
-    t = t.union(ycyl(p.sr_sleeve_r + 1.5, y_in, y_in + 1.5, x, z).cut(ycyl(seat, y_in - 1, y_in + 2, x, z)))
+    # shallow crown-free lands at the ends keep the line on the roller (v0.2:
+    # slim 0.6 mm lands so adjacent rollers clear in the shorter 72T drum run)
+    t = t.union(ycyl(p.sr_sleeve_r + 0.6, y_out - 1.5, y_out, x, z).cut(ycyl(seat, y_out - 2, y_out + 1, x, z)))
+    t = t.union(ycyl(p.sr_sleeve_r + 0.6, y_in, y_in + 1.5, x, z).cut(ycyl(seat, y_in - 1, y_in + 2, x, z)))
     return t
 
 
@@ -220,13 +306,13 @@ def sensor_bracket(p) -> cq.Workplane:
     z0 = L["z0"]
     zb = L["deck_bot"]
     yo_face = p.y_outer_wall[1]                     # 155
-    yp0, yp1 = p.y_gear[0] + 0.5, p.y_rollers[1]    # 92.5 .. 95.5 roller plate
+    yp0, yp1 = p.y_drive[0] + 0.5, p.y_rollers[1]    # 92.5 .. 95.5 roller plate
     xs = [r[0] for r in L["sr"] if r[2] == "fixed"]
     zr = z0 - p.sr_line_r
-    x0, x1 = xs[0] - 8, xs[1] + 8
-    plate = box(x0, x1, yp0, yp1, zb, zr + 6)
+    x0, x1 = xs[0] - 6, xs[1] + 6
+    plate = box(x0, x1, yp0, yp1, zb, zr + 1)
     for x in xs:
-        plate = plate.union(ycyl(7.5, yp0, yp1, x, zr))
+        plate = plate.union(ycyl(6.6, yp0, yp1, x, zr))
     plate = plate.cut(box(x0 - 1, x0 + 14, yp0 - 1, yp1 + 1, zr - 4, zr + 20).intersect(
         box(xs[0] + 9, x0 + 14, yp0 - 1, yp1 + 1, zr - 4, zr + 20)))
     # beam along y to the outer wall, under the centre roller
@@ -291,11 +377,20 @@ def sensor_yoke(p) -> cq.Workplane:
     for ya in (ya0, y_out):
         y = y.union(ycyl(6, ya, ya + arm_t, xc, zc))
     y = y.cut(ycyl(P.CLR["M5"] / 2, ya0 - 1, ya1 + 1, xc, zc))
-    # M4 to the load cell free end (counterbored from below)
+    # M4 to the load cell free end (counterbored from below, M4 SHCS head 7.0)
     for off in P.LOAD_CELL["hole_from_end"]:
         yy = p.y_cell[1] + off
         y = y.cut(cyl_between(P.CLR["M4"] / 2, zy0 - 1, zy1 + 1, xc, yy))
-        y = y.cut(cyl_between(3.8, zy0 - 1, zy0 + 4.2, xc, yy))
+        y = y.cut(cyl_between(3.6, zy0 - 1, zy0 + 4.2, xc, yy))
+    # v0.2 belt drive: the tight GT2 span passes under the drum-side edge of the
+    # beam end; narrow the beam to xc - 4.5 there and chamfer the lower edge.
+    yb0, yb1 = p.y_cell[1] - 1, p.y_belt[1] + 2.5
+    y = y.cut(box(xc - 7, xc - 4.5, yb0, yb1, zy0 - 1, zy1 + 1))
+    ch = 1.5
+    tri = (cq.Workplane("XZ").polyline([(xc - 4.5 - 0.01, zy0 - 0.01), (xc - 4.5 + ch, zy0 - 0.01),
+                                         (xc - 4.5 - 0.01, zy0 + ch)]).close()
+           .extrude(-(yb1 - yb0)).translate((0, yb0, 0)))
+    y = y.cut(tri)
     # rib under the beam between the arms, clear of the roller
     y = y.cut(box(xc - 3, xc + 3, y_in + 4, y_out - 4, zy0 - 1, zy0 + 2.5))
     return y
@@ -411,8 +506,12 @@ def hardware(p):
     motor = motor.union(ycyl(P.NEMA17["boss_d"] / 2, y0, y0 + 2, mx, mz))
     motor = motor.union(ycyl(2.5, y0, y0 + P.NEMA17["shaft_len"], mx, mz))
     out.append(("nema17", motor, P.NEMA17["mass"]))
-    out.append(("axle_m8", ycyl(4.0, p.y_inner_wall[1] - 4, p.y_outer_wall[0] + 4, L["drum_x"], L["drum_z"]), P.HW_MASS["m8_axle"]))
-    for y in (p.y_flange_in[1], p.y_flange_out[0] - P.B608["w"]):
+    out.append(("gt2_pulley16", pulley16(p), P.PULLEY16["mass"]))
+    out.append((f"gt2_belt_{p.belt_len:.0f}", belt(p), P.GT2["mass_per_m"] * p.belt_len / 1000))
+    # self-traversing REX hex shaft through two 608 carried by the frame bosses
+    y_sh0, y_sh1 = 58.0, p.y_outer_wall[0] + 4.0
+    out.append(("rex_shaft_8mm", ycyl(4.0, y_sh0, y_sh1, L["drum_x"], L["drum_z"]), P.HEX_SHAFT["mass"]))
+    for y in (60.0, 157.0):
         out.append(("608", ycyl(11, y, y + 7, L["drum_x"], L["drum_z"]).cut(ycyl(4.05, y - 1, y + 8, L["drum_x"], L["drum_z"])), P.B608["mass"]))
     # load cell
     xc = L["cell_x"]

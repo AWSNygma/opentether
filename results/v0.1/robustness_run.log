@@ -1,0 +1,13 @@
+[23:54:26] model change lite done
+[23:54:50] model change pro done
+[23:55:06] loaded workspace done
+[23:55:12] modal lite: f1 median 5.2 Hz, cutting area p5..p95 4.5..7.3 Hz, shaper 3hump_ei @ 5.2 Hz
+[23:55:19] modal pro: f1 median 6.4 Hz, cutting area p5..p95 5.1..8.9 Hz, shaper 3hump_ei @ 6.8 Hz
+[23:55:58] modal done
+[23:56:41] faults lite done
+[23:57:44] faults pro done
+[00:00:12] envelope done
+[00:00:12] Monte Carlo: 64 samples x 2 variants x 2 post configs x 9 locations + 56 OAT instances, 16 processes
+[00:04:23] Monte Carlo pool done in 252s
+[00:04:24] Monte Carlo summary done
+[00:04:24] wrote /Users/markbaldwin/projects/opentether/results/robustness_summary.json

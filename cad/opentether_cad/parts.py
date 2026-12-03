@@ -152,21 +152,24 @@ def registry(p) -> list[Part]:
         side = "left" if v == "l" else "right"
         mk = (lambda fn, v: (lambda p, f: fn(p, f) if v == "l" else mirror_y(fn(p, f))))
         add(Part(f"winch_drum_{v}", mk(lambda p, f: W.drum(p, fast=f), v), lambda p: per_side, "winch",
-                 orient="axis vertical, gear face down", hardware="2x 608, 4x M3 insert, M3 set screw (anchor)",
+                 orient="axis vertical, pulley end down", hardware="2x 608, 4x M3 insert, M3 set screw (anchor)",
                  place=_winch_place(v), note=f"{side}-hand helix"))
         add(Part(f"winch_motor_mount_{v}", mk(lambda p, f: W.motor_mount(p), v), lambda p: per_side, "winch",
-                 orient="plate flat, flanges up", hardware="NEMA17, 4x M3x8, 6x M4x10", place=_winch_place(v)))
+                 orient="plate flat, flanges up", hardware="NEMA17 + GT2 16T pulley, 4x M3x8 + washers (tension slot), 5x M4x10",
+                 place=_winch_place(v)))
         add(Part(f"exit_block_{v}", mk(lambda p, f: W.exit_block(p), v), lambda p: per_side, "winch",
                  orient="mounting face (x=108) down", hardware="2x 625 + 5 mm pin (pulley); fairlead 2x 625 on M5x30 + 2x MR63 on M3x30; 4x M4 inserts",
                  place=_winch_place(v)))
-    add(Part("winch_gear60", lambda p, f: W.gear60(p, f), lambda p: 4 * nd, "winch", material="PETG/PA",
-             orient="flat", hardware="4x M3x25 to the drum", place=_winch_place("l") if False else None))
-    R[-1].place = _sym_winch(lambda p: W.gear60)
-    add(Part("winch_pinion12", lambda p, f: W.pinion12(p, f), lambda p: 4 * nd, "winch", material="PA/PETG (steel M1 12T upgrade)",
-             orient="hub down", hardware="M3x6 set screw + M3 nut", place=None))
+    add(Part("winch_pulley96", lambda p, f: W.pulley96(p, f), lambda p: 4 * nd, "winch", material="PETG/PA",
+             orient="flange down (drum side down)",
+             hardware="GT2 96T for 9 mm belt; 7 mm hex bore on the REX shaft, M3 insert + M3x6 set screw",
+             place=None, note=f"6:1 with a stock GT2 16T motor pulley, {p.belt_len:.0f} mm closed belt"))
     R[-1].place = _sym_winch(None)
-    add(Part("winch_axle_spacer", lambda p, f: W.axle_spacer_inner(p), lambda p: 4 * nd, "winch", orient="upright",
-             hardware="M8x110 axle bolt + nut", place=None))
+    add(Part("winch_axle_spacer", lambda p, f: W.axle_spacer_inner(p), lambda p: 0, "alt", orient="upright",
+             hardware="8 mm REX shaft spacer (optional; shaft collars normally set the drum home)", place=None))
+    R[-1].place = _sym_winch(None)
+    add(Part("winch_follower", lambda p, f: W.follower(p), lambda p: 4 * nd, "winch", material="PTFE or PETG",
+             orient="upright", hardware="2x M3 to the sensor bracket; rides in the empty groove", place=None))
     R[-1].place = _sym_winch(None)
     add(Part("sensor_roller_fixed", lambda p, f: W.roller_sleeve(p, "fixed"), lambda p: 8 * nd, "winch", orient="upright",
              hardware="2x 625, M5x70 shoulder bolt", place=None))
@@ -212,28 +215,27 @@ def registry(p) -> list[Part]:
     add(Part("bay_cover_r", lambda p, f: C.bay_cover(p, "right"), lambda p: 1, "pod", orient="outer face down",
              hardware="12x M4x10", place=_once))
     add(Part("connector_panel_l", lambda p, f: C.connector_panel(p, "left"), lambda p: 1, "pod", orient="face down",
-             hardware="E-stop jack 16 mm, DC/XT60, USB-B, 2x GX12, 4x M3x8", place=_once))
+             hardware="22 mm latching E-stop, 24 V DC input, USB-C, CAN GX12, 4x M3x8", place=_once))
     add(Part("connector_panel_r", lambda p, f: C.connector_panel(p, "right"), lambda p: 1, "pod", orient="face down",
-             hardware="spare / load-cell harness GX12, 4x M3x8", place=_once))
+             hardware="load-cell harness GX12, spare, 4x M3x8", place=_once))
     add(Part("drum_bay_cover", lambda p, f: C.drum_bay_cover(p), lambda p: 2, "pod", orient="top face down",
              hardware="M4 nuts on the tie rods", place=_rot_pair))
     add(Part("handle_upright", lambda p, f: C.handle_upright(p), lambda p: 2, "pod", orient="on its side",
              hardware="2x M4x12, 1 M4 insert", place=_rot_pair))
     add(Part("handle_grip", lambda p, f: C.handle_grip(p), lambda p: 1, "pod", orient="flat face down",
              hardware="2x M4x30", place=_once))
-    # ---- post kit (not part of the pod)
+    # ---- post kit (braced truss; not part of the pod)
     lv = len(p.decks)
-    add(Part("post_corner_bracket", lambda p, f: S.corner_bracket(p), lambda p: 4, "posts", orient="top jaw down",
-             hardware="2x M6 thumbscrew + nut, 2x wood screw 4x30, M4 to the arm", in_pod=False))
-    add(Part("post_corner_bracket_tubes", lambda p, f: S.corner_bracket(p, "tubes"), lambda p: 0, "alt",
-             orient="top jaw down", hardware="2x 12 mm steel tube arm", in_pod=False, note="tube-arm option"))
-    add(Part("post_socket", lambda p, f: S.post_socket(p), lambda p: 4, "posts", orient="upright",
-             hardware="12 mm rod 220, 2x M4x30 pinch, M4 to the arm; arm 20x20 extrusion "
-                      f"{S.arm_geometry(p)['arm_len']} mm", in_pod=False))
-    add(Part("post_socket_tubes", lambda p, f: S.post_socket(p, "tubes"), lambda p: 0, "alt", orient="upright",
-             hardware="2x 12 mm tube", in_pod=False, note="tube-arm option"))
+    add(Part("post_corner_bracket", lambda p, f: S.corner_bracket(p), lambda p: 4, "posts", orient="hub up",
+             hardware="mast foot socket + 3 strut lugs; 2x M6 table screws", in_pod=False,
+             note="base bracket, clamps the table/spoilboard corner"))
+    add(Part("post_socket", lambda p, f: S.post_socket(p), lambda p: 4, "posts", orient="hub down",
+             hardware="25 mm steel tube mast + 3x 2020 strut; M4 pinch", in_pod=False,
+             note="apex gusset at the mast top"))
+    add(Part("strut_foot", lambda p, f: S.strut_foot(p), lambda p: 12, "posts", orient="pad down",
+             hardware="2020 strut end + M5 to the table", in_pod=False, note="3 per post"))
     add(Part("post_collar", lambda p, f: S.split_collar(p), lambda p: 4 * 2 * lv, "posts", orient="flat",
-             hardware="M4x20 thumbscrew + nut", in_pod=False))
+             hardware="M4 thumbscrew + nut (clamps the 25 mm mast)", in_pod=False))
     add(Part("swivel_ring", lambda p, f: S.swivel_ring(p), lambda p: 4 * lv, "posts", orient="flat", in_pod=False))
     add(Part("line_terminal", lambda p, f: S.line_terminal(p), lambda p: nl, "posts", orient="cone up",
              hardware="1.5 mm UHMWPE line (knot)", in_pod=False))

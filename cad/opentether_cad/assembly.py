@@ -143,7 +143,8 @@ def measured_module_geometry(p, built=None):
     return dict(drum_axis_xz=drum_xz.tolist(), departure_x=float(pts[0][0]), departure_z=float(pts[0][1]),
                 roller_axes_xz=[c1[[0, 2]].tolist(), cc[[0, 2]].tolist(), c3[[0, 2]].tolist()],
                 fairlead_x=fair[0][0], exit_pulley_centre=pc.tolist(), exit_height=float(pc[2]),
-                fleet_distance=float(fair[0][0] - pts[0][0]),
+                fleet_distance=0.0,     # self-traversing drum: departure fixed, kinematic fleet = 0
+                drum_setback=float(fair[0][0] - pts[0][0]),   # physical drum-axis -> fairlead x gap
                 internal_length=float(l_sensor + l_tail), path_xz=pts.tolist(),
                 arrival=arrival.tolist())
 

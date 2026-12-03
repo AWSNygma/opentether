@@ -3,15 +3,20 @@ README.md
 pyproject.toml
 src/opentether/__init__.py
 src/opentether/__main__.py
+src/opentether/_compat.py
 src/opentether/calibration.py
 src/opentether/cli.py
 src/opentether/config.py
+src/opentether/cutting.py
 src/opentether/dynamics.py
 src/opentether/export.py
+src/opentether/faults.py
 src/opentether/gcode.py
 src/opentether/jobs.py
 src/opentether/kinematics.py
+src/opentether/modal.py
 src/opentether/post.py
+src/opentether/robust.py
 src/opentether/simcal.py
 src/opentether/statics.py
 src/opentether/workspace.py
@@ -24,6 +29,7 @@ src/opentether.egg-info/requires.txt
 src/opentether.egg-info/top_level.txt
 tests/test_cad.py
 tests/test_cli.py
+tests/test_dynamics_physics.py
 tests/test_export.py
 tests/test_gcode.py
 tests/test_kinematics.py
@@ -32,3 +38,4 @@ tests/test_klipper_kinematics.py
 tests/test_klipper_procedures.py
 tests/test_klipper_python.py
 tests/test_post.py
+tests/test_robust_models.py

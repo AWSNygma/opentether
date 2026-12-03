@@ -170,7 +170,8 @@ def test_rotation_and_output_frame(pro):
     A = np.array([m.end[:2] for m in a])
     assert np.allclose(W @ R.T + o, A, atol=2e-3)
     # with feed-forward, the shift is rotated consistently: friction lead along the motion
-    res = post_process_ex("G21 G90\nG0 X0 Y0\nG1 X300 F1200\n", pro, o, PostOptions(rotation_deg=30.0, cut_force=0))
+    res = post_process_ex("G21 G90\nG0 X0 Y0\nG1 X300 F1200\n", pro, o,
+                          PostOptions(rotation_deg=30.0, cut_force=0, mu=0.18))
     mid = len(res.shift) // 2
     assert res.shift[mid, 0] > 0.05 and abs(res.shift[mid, 1]) < res.shift[mid, 0]
 

@@ -20,8 +20,9 @@ so the force grows mainly with depth of cut. The tooth-pass frequency
 (z * rpm / 60 = 600 Hz at 18k rpm) is far above the pod modes (4-25 Hz), so
 the pod sees the mean force.
 
-Router: Makita RT0701C (710 W input, 10,000-30,000 rpm, 1/4" collet,
-clockwise rotation seen from above).
+Router: Makita RT0701C (710 W input, 10,000-30,000 rpm on a 1-6 speed dial,
+1/4" collet, 1.8 kg with the standard base, clockwise rotation seen from
+above).
 """
 from __future__ import annotations
 
@@ -41,7 +42,22 @@ class Cutter:
 
 
 ROUTER = {"name": "Makita RT0701C", "power_in_W": 710.0, "rpm_min": 10000.0, "rpm_max": 30000.0,
-          "collet_in": 0.25, "mass_motor_kg": 1.4, "rotation": "clockwise seen from above"}
+          "collet_in": 0.25, "mass_kg": 1.8, "rotation": "clockwise seen from above",
+          # speed dial setting -> no-load rpm (instruction manual table; electronic speed
+          # control holds it under load). No M3 S control: set the dial by hand.
+          "dial_rpm": {1: 10000, 2: 12000, 3: 17000, 4: 22000, 5: 27000, 6: 30000}}
+
+
+def dial_for_rpm(rpm: float) -> float:
+    """RT0701C dial setting (interpolated, 1-6) for a spindle speed."""
+    d = ROUTER["dial_rpm"]
+    keys = sorted(d)
+    if rpm <= d[keys[0]]:
+        return float(keys[0])
+    for a, b in zip(keys[:-1], keys[1:]):
+        if rpm <= d[b]:
+            return a + (rpm - d[a]) / (d[b] - d[a])
+    return float(keys[-1])
 
 
 @dataclass

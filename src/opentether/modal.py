@@ -3,8 +3,9 @@
 The pod on its lines is a 3-DOF (x, y, psi) mass-spring system while it
 slides (friction then only dissipates). Stiffness K comes from the plant
 model of opentether.dynamics (elastic lines in series with the stepper
-torque-angle springs, geometric/tension stiffness included) by central
-differences at the commanded unstretched lengths; M = diag(m, m, I_z).
+torque-angle springs and the compliant posts, geometric/tension stiffness
+included) by central differences at the commanded unstretched lengths;
+M = diag(m, m, I_z).
 
     K phi = omega^2 M phi,  units: K in N/mm and N*mm/rad, M in kg and
     kg*mm^2 -> omega^2 = 1000 * eig(K, M)  [1/s^2]
@@ -37,10 +38,12 @@ def plant_stiffness(m: Machine, poses, cfg: D.SimConfig | None = None, h=(1e-4, 
     P = D._Plant([m] * len(poses), [cfg] * len(poses))
     z = np.zeros_like(poses)
     K = np.zeros((len(poses), 3, 3))
+    D.settle_posts(P, poses, L0)
     for j in range(3):
         dp = np.zeros(3)
         dp[j] = h[j]
-        K[:, :, j] = -(D._planar(P, poses + dp, z, L0) - D._planar(P, poses - dp, z, L0)) / (2 * h[j])
+        K[:, :, j] = -(D._planar(P, poses + dp, z, L0, iters=12)
+                       - D._planar(P, poses - dp, z, L0, iters=12)) / (2 * h[j])
     bad = np.any((T < m.t_min - 1e-6) | (T > m.t_max + 1e-6), axis=1)
     K[bad] = np.nan
     return K

@@ -1,0 +1,8 @@
+[00:09:32] Monte Carlo: 64 samples x 2 variants x 3 post configs x 9 locations + 56 OAT instances, 16 processes
+[00:17:56] Monte Carlo pool done in 504s
+/Users/markbaldwin/projects/opentether/src/opentether/robust.py:383: RuntimeWarning: All-NaN slice encountered
+  vals.append(np.nanmedian(v))
+/Users/markbaldwin/projects/opentether/src/opentether/robust.py:379: RuntimeWarning: Mean of empty slice
+  vals.append(np.nanmean(np.abs(v)))
+[00:17:57] Monte Carlo summary done
+[00:17:57] wrote /Users/markbaldwin/projects/opentether/results/robustness_summary.json

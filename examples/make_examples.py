@@ -422,15 +422,22 @@ def cal_data(path):
     m = load_machine("pro")
     rng = np.random.default_rng(7)
     truth = perturbed_truth(m, rng)
+    # v0.2 recording: every pose at two pretension levels; the true line is
+    # 10 % softer than the config EA and the posts are 400 N/mm (config 500)
+    truth.machine.EA = 0.9 * m.EA
+    truth.machine.anchor_stiffness = 400.0
+    levels = [15.0, 45.0]
     poses = plan_poses(m, 5, 3)
-    q, T, _ = measure(truth, poses, rng)
+    q, T, _ = measure(truth, poses, rng, t_refs=levels)
     tape = tape_from_anchors(truth.machine.anchors_xy, 1.0, rng)
     mfile = Path(path).with_name("pro_nominal.machine.json")
     write_machine_json(mfile, m)
-    d = {"schema": 1, "machine_file": mfile.name, "poses_guess": poses.round(3).tolist(),
-         "q": q.round(4).tolist(), "T": T.round(2).tolist(),
+    d = {"schema": 1, "machine_file": mfile.name,
+         "poses_guess": np.repeat(poses, len(levels), axis=0).round(3).tolist(),
+         "t_ref": levels * len(poses), "q": q.round(4).tolist(), "T": T.round(2).tolist(),
          "tape": {f"{a}-{b}": round(v, 1) for (a, b), v in tape.items()},
-         "_truth_anchors_xy": {k: [round(float(x), 3) for x in v] for k, v in truth.machine.anchors_xy.items()}}
+         "_truth_anchors_xy": {k: [round(float(x), 3) for x in v] for k, v in truth.machine.anchors_xy.items()},
+         "_truth_EA_N": truth.machine.EA, "_truth_post_stiffness_N_per_mm": truth.machine.anchor_stiffness}
     Path(path).write_text(json.dumps(d, indent=1))
     print(f"wrote {path} and {mfile}")
 
