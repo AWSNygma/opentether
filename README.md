@@ -40,6 +40,7 @@ mechanical issue (drum stroke packaging) is to be settled there
 | [docs/wiring.md](docs/wiring.md) | mains, E-stop, contactor, 24 V, boards, sensors, commissioning checklist |
 | [docs/simulation.md](docs/simulation.md) | plant model, modal analysis, Monte Carlo, faults, feeds and depths |
 | [docs/shopping-list.md](docs/shopping-list.md) | what to buy, phase 1 (bench) and phase 2, with sources |
+| [docs/shopping-list-amazon.md](docs/shopping-list-amazon.md) | the same as an Amazon US cart (ASINs), plus what to buy elsewhere |
 | [docs/toolchain.md](docs/toolchain.md) | CAM -> post-processor -> check -> simulate -> cut |
 | `config/machines/` | machine definitions (TOML, the single source of geometry) and exported machine JSON for the firmware |
 | `src/opentether/` | Python core: kinematics, statics, calibration, workspace, yaw map, dynamics, G-code, post-processor, CLI |
